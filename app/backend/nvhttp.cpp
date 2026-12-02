@@ -5,6 +5,8 @@
 #ifdef AURORA_STREAM_RUNTIME
 #include "../AuroraStreamEntry.h"
 #include "aurora-bitrate.h"
+#include <QRegularExpression>
+#include <algorithm>
 #endif
 #include <Limelight.h>
 
@@ -31,6 +33,14 @@
 #define QUIT_TIMEOUT_MS 30000
 
 static constexpr qint64 AURORA_PAIRED_RESPONSE_LIMIT = 64;
+
+#ifdef AURORA_STREAM_RUNTIME
+static bool isAuroraSafetySessionId(const QString& sessionId)
+{
+    static const QRegularExpression pattern(QStringLiteral(R"(\A[0-9a-f]{32}\z)"));
+    return pattern.match(sessionId).hasMatch();
+}
+#endif
 
 NvHTTP::NvHTTP(NvAddress address, uint16_t httpsPort, QSslCertificate serverCert, bool exactEndpoint) :
     m_ServerCert(serverCert),
@@ -281,6 +291,15 @@ NvHTTP::startApp(QString verb,
     const bool pairedEndpoint = streamConfig->requireEncryption && m_ExactEndpoint && !m_ServerCert.isNull() && httpsPort();
     const bool offerClientCursor = requestClientCursor && pairedEndpoint;
     const bool offerDisplaySwitch = requestDisplaySwitch && pairedEndpoint;
+    QString safetyQuery;
+#ifdef AURORA_STREAM_RUNTIME
+    if (pairedEndpoint && (verb == "launch" || verb == "resume")) {
+        const auto sessionId = qEnvironmentVariable("AURORA_STREAM_SAFETY_SESSION");
+        if (isAuroraSafetySessionId(sessionId)) {
+            safetyQuery = QStringLiteral("&auroraSafetySession=") + sessionId;
+        }
+    }
+#endif
     int riKeyId;
 
     memcpy(&riKeyId, streamConfig->remoteInputAesIv, sizeof(riKeyId));
@@ -310,7 +329,7 @@ NvHTTP::startApp(QString verb,
                                    "&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+
                                    (offerClientCursor ? QStringLiteral("&auroraClientCursor=1") : QString())+
                                    (offerDisplaySwitch ? QStringLiteral("&auroraDisplaySwitch=1") : QString())+
-                                   LiGetLaunchUrlQueryParameters(),
+                                   safetyQuery + LiGetLaunchUrlQueryParameters(),
                                    LAUNCH_TIMEOUT_MS);
 
     qInfo() << "Launch response:" << response;
@@ -581,6 +600,51 @@ QByteArray NvHTTP::sendAuroraPrivacyAppearance(const QString& action, const QByt
         }
     }
     throw GfeHttpResponseException(400, "Invalid Aurora privacy appearance response");
+}
+
+bool NvHTTP::isValidAuroraSafetyRequest(const QString& sessionId, const QString& action)
+{
+    return isAuroraSafetySessionId(sessionId) &&
+        (action == "status" || action == "mute-on" || action == "mute-off" ||
+         action == "restore-on" || action == "restore-off" ||
+         action == "lock-on" || action == "lock-off" || action == "finish");
+}
+
+QByteArray NvHTTP::sendAuroraSessionSafety(const QString& sessionId, const QString& action,
+                                          const QSslConfiguration& clientIdentity)
+{
+    if (!isValidAuroraSafetyRequest(sessionId, action)) {
+        throw GfeHttpResponseException(400, "Invalid Aurora session safety request");
+    }
+
+    bool notFound = false;
+    QScopedPointer<QNetworkReply> reply(openAuroraPairedPost(QStringLiteral("aurora-session-safety"),
+        QStringLiteral("session=") + sessionId + QStringLiteral("&action=") + action,
+        clientIdentity, AURORA_PAIRED_RESPONSE_LIMIT, &notFound));
+    if (notFound) {
+        return QByteArrayLiteral("unsupported");
+    }
+
+    const auto response = reply->read(AURORA_PAIRED_RESPONSE_LIMIT + 1);
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status == 202 && response == "pending") {
+        return response;
+    }
+    if (status == 200) {
+        if (response == "unavailable" || response == "rejected" || response == "failed" ||
+                response == "pending" || response == "unsupported") {
+            return response;
+        }
+
+        const auto fields = response.split(' ');
+        if (fields.size() == 7 && fields.first() == "ok" &&
+                std::all_of(fields.cbegin() + 1, fields.cend(), [](const QByteArray& field) {
+                    return field == "0" || field == "1";
+                })) {
+            return response;
+        }
+    }
+    throw GfeHttpResponseException(400, "Invalid Aurora session safety response");
 }
 
 QByteArray NvHTTP::sendAuroraBitrate(const AuroraBitrate::Request& request,

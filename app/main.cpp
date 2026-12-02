@@ -389,6 +389,7 @@ static int runAuroraPairedCommand(int argc, char** argv)
     const bool displays = std::strcmp(command, "display-control") == 0;
     const bool bitrate = std::strcmp(command, "bitrate") == 0;
     const bool probe = std::strcmp(command, "route-probe") == 0;
+    const bool safety = std::strcmp(command, "session-safety") == 0;
     AuroraBitrate::Request bitrateRequest;
     const int expectedArgumentCount = argc;
     if (bitrate && !AuroraBitrate::parseRequest(argc, argv, bitrateRequest)) {
@@ -396,7 +397,12 @@ static int runAuroraPairedCommand(int argc, char** argv)
               stderr);
         return 2;
     }
-    if ((displays && argc != 5 && argc != 6) || (!bitrate && !appearance && !displays && argc != 5)) {
+    if (safety && argc != 6) {
+        fputs("Usage: AuroraStream --aurora-runtime session-safety <host:port> <host-uuid> <session-id> "
+              "<status|mute-on|mute-off|restore-on|restore-off|lock-on|lock-off|finish>\n", stderr);
+        return 2;
+    }
+    if ((displays && argc != 5 && argc != 6) || (!bitrate && !appearance && !displays && !safety && argc != 5)) {
         fprintf(stderr, "Usage: AuroraStream --aurora-runtime %s <ip:port> <host-uuid> <%s>\n",
             command, displays ? "list|create|select <id>|remove <id>" :
             probe ? "sample|access" : privacy ? "status|on|off|display-off" : "restart|shutdown");
@@ -407,13 +413,14 @@ static int runAuroraPairedCommand(int argc, char** argv)
 #endif
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
-    if ((bitrate || appearance || displays) && args.size() != expectedArgumentCount) {
+    if ((bitrate || appearance || displays || safety) && args.size() != expectedArgumentCount) {
         return 2;
     }
     if (appearance && args.size() != 5 && args.size() != 6) {
         return 2;
     }
-    const auto action = args[4];
+    const auto action = args[safety ? 5 : 4];
+    const auto safetySessionId = safety ? args[4] : QString();
     const bool validAppearance = appearance &&
         ((args.size() == 5 && (action == "read" || action == "reset")) ||
          (args.size() == 6 && action == "save"));
@@ -431,7 +438,8 @@ static int runAuroraPairedCommand(int argc, char** argv)
     const auto uuidPattern = QRegularExpression(QStringLiteral(
         R"(\A[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\z)"));
     const int httpsPort = port + DEFAULT_HTTPS_PORT - DEFAULT_HTTP_PORT;
-    const bool validAction = displays ? validDisplay : appearance ? validAppearance : bitrate || (probe
+    const bool validAction = safety ? NvHTTP::isValidAuroraSafetyRequest(safetySessionId, action) :
+        displays ? validDisplay : appearance ? validAppearance : bitrate || (probe
         ? (action == "sample" || probeAccess) && NvHTTP::hasAuthenticatedHostFingerprint()
         : privacy ? (action == "status" || action == "on" || action == "off" || action == "display-off")
                   : (action == "restart" || action == "shutdown"));
@@ -450,9 +458,9 @@ static int runAuroraPairedCommand(int argc, char** argv)
     }
 
     const auto certificate = ComputerManager::readSavedCertificate(uuid);
-    const bool verifyControlHost = certificate.isNull() && (privacy || bitrate || appearance || displays) &&
+    const bool bootstrapControlHost = certificate.isNull() && (privacy || bitrate || appearance || displays || safety) &&
         NvHTTP::hasAuthenticatedHostFingerprint();
-    if (certificate.isNull() && !probe && !verifyControlHost) {
+    if (certificate.isNull() && !probe && !bootstrapControlHost) {
         fputs("Aurora has no saved pairing certificate for this host.\n", stderr);
         return 3;
     }
@@ -469,7 +477,7 @@ static int runAuroraPairedCommand(int argc, char** argv)
                 NvHTTP::getXmlString(info, "uniqueid").compare(uuid, Qt::CaseInsensitive) == 0 &&
                 NvHTTP::getXmlString(info, "PairStatus") == "1";
         };
-        if (verifyControlHost && !verifyPairedHost()) {
+        if ((safety || bootstrapControlHost) && !verifyPairedHost()) {
             fputs("Aurora could not confirm the paired control endpoint.\n", stderr);
             return 4;
         }
@@ -499,6 +507,9 @@ static int runAuroraPairedCommand(int argc, char** argv)
             const qint64 median = successful
                 ? (measured[(successful - 1) / 2] + measured[successful / 2]) / 2 : 0;
             printf("aurora-route/1,%d,%lld\n", successful, static_cast<long long>(median));
+        } else if (safety) {
+            const auto response = http.sendAuroraSessionSafety(safetySessionId, action, clientIdentity);
+            return puts(response.constData()) >= 0 && fflush(stdout) == 0 ? 0 : 4;
         } else if (displays) {
             const auto response = http.sendAuroraDisplayControl(action, displayId, clientIdentity);
             return puts(response.constData()) >= 0 && fflush(stdout) == 0 ? 0 : 4;
@@ -628,7 +639,8 @@ int main(int argc, char *argv[])
         return runAuroraClientProof(argc, argv);
     if (operation == AuroraStreamOperation::Power || operation == AuroraStreamOperation::Privacy ||
         operation == AuroraStreamOperation::Bitrate || operation == AuroraStreamOperation::RouteProbe ||
-        operation == AuroraStreamOperation::PrivacyAppearance || operation == AuroraStreamOperation::DisplayControl) {
+        operation == AuroraStreamOperation::PrivacyAppearance || operation == AuroraStreamOperation::DisplayControl ||
+        operation == AuroraStreamOperation::SessionSafety) {
         return runAuroraPairedCommand(argc, argv);
     }
     if (argc > 1 && std::strcmp(argv[1], "wallpaper") == 0) {

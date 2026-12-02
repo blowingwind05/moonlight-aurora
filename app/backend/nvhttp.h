@@ -196,6 +196,9 @@ public:
     void sendAuroraPower(const QString& action, const QSslConfiguration& clientIdentity);
     QByteArray sendAuroraPrivacy(const QString& action, const QSslConfiguration& clientIdentity);
 #ifdef AURORA_STREAM_RUNTIME
+    static bool isValidAuroraSafetyRequest(const QString& sessionId, const QString& action);
+    QByteArray sendAuroraSessionSafety(const QString& sessionId, const QString& action,
+                                       const QSslConfiguration& clientIdentity);
     QByteArray sendAuroraBitrate(const AuroraBitrate::Request& request, const QSslConfiguration& clientIdentity);
     QByteArray sendAuroraDisplayControl(const QString& action, const QString& id,
                                         const QSslConfiguration& clientIdentity);

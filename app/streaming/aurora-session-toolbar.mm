@@ -12,6 +12,7 @@
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <bitset>
@@ -21,6 +22,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
 #include <SDL_syswm.h>
+#include <QThread>
 #include <QThreadPool>
 #include <algorithm>
 #include <array>
@@ -49,6 +51,47 @@ namespace {
         QTemporaryDir files;
         std::atomic<bool> live{true};
     };
+
+    QByteArray runSessionSafety(const AuroraSessionPrivacy& session,
+                                const QString& sessionId, const QString& action, int timeoutMs = 8000)
+    {
+        if (!session.live) return {};
+
+        // Reuse the paired command's endpoint, UUID and certificate checks.
+        // The child can be stopped as soon as the playback worker detaches.
+        const auto& target = session.target;
+        QProcess child;
+        child.setProgram(target.program);
+        child.setWorkingDirectory(target.workingDirectory);
+        child.setProcessEnvironment(target.environment);
+        child.setStandardInputFile(QProcess::nullDevice());
+        child.setStandardErrorFile(QProcess::nullDevice());
+        child.setArguments({QStringLiteral("--aurora-runtime"), QStringLiteral("session-safety"),
+                            target.endpoint, target.uuid, sessionId, action});
+
+        constexpr int replyLimit = 64;
+        QElapsedTimer timeout;
+        QByteArray reply;
+        timeout.start();
+        child.start();
+        while (session.live && child.state() != QProcess::NotRunning && !timeout.hasExpired(timeoutMs)) {
+            child.waitForFinished(80);
+            reply += child.read(replyLimit + 1 - reply.size());
+            if (reply.size() > replyLimit) break;
+        }
+        if (child.state() != QProcess::NotRunning) {
+            child.kill();
+            child.waitForFinished(300);
+            return {};
+        }
+        if (!session.live || reply.size() > replyLimit || child.error() == QProcess::FailedToStart ||
+            child.exitStatus() != QProcess::NormalExit || child.exitCode() != 0) return {};
+        reply += child.read(replyLimit + 1 - reply.size());
+        if (reply.size() > replyLimit) return {};
+        if (reply.endsWith("\r\n")) reply.chop(2);
+        else if (reply.endsWith('\n')) reply.chop(1);
+        return reply;
+    }
 
     bool writeAppearanceImage(const QString& path, const QByteArray& png)
     {
@@ -782,6 +825,12 @@ namespace {
     NSOpenPanel* _appearancePicker;
     std::shared_ptr<AppearanceEdit> _appearanceEdit;
     std::bitset<256> _appearanceMouseButtons;
+    QString _sessionSafetyId;
+    bool _sessionSafetyEnding;
+    QVariantMap _sessionSafety;
+    std::array<NSSwitch*, AuroraMacSessionSafety::Options.size()> _sessionSafetySwitches;
+    NSTextField* _sessionSafetyMessage;
+    NSButton* _sessionSafetyRefresh;
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
@@ -835,6 +884,14 @@ namespace {
 - (void)updateConnectionQuality:(BOOL)poor;
 - (void)requestPrivacy:(AuroraPrivacyOperation)operation;
 - (void)updatePrivacyMenu;
+- (void)configureSessionSafety;
+- (void)clearSessionSafetyControls;
+- (BOOL)sessionSafetyPending;
+- (void)updateSessionSafety;
+- (void)refreshSessionSafety:(id)sender;
+- (void)changeSessionSafety:(NSSwitch*)sender;
+- (void)requestSessionSafety:(const QString&)option enabled:(BOOL)enabled;
+- (void)runSessionSafetyAction:(const QString&)action;
 - (void)updateBitrateControls;
 - (void)requestBitrate:(const AuroraBitrate::Request&)request;
 - (void)finishBitrateRequest:(const AuroraBitrate::Request&)request reply:(const QByteArray&)reply;
@@ -1013,6 +1070,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     };
     _qtTitle->onDisplays = [self](const QRectF& rect) { [self showDisplaysFrom:rect]; };
     _qtTitle->rootObject()->setProperty("displaySnapshot", _displayState);
+    _qtTitle->onSessionSafety = [self](const QString& option, bool enabled) {
+        [self requestSessionSafety:option enabled:enabled];
+    };
+    _qtTitle->setSessionSafety(_sessionSafety);
     QObject::connect(_qtTitle, &QQuickWindow::frameSwapped, _qtTitle, [self] {
         _qtTitleHasFrame = YES;
     }, Qt::QueuedConnection);
@@ -1503,6 +1564,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _bitrateLabel = nil;
     _bitrateFeedback = nil;
     _bitrateSlider = nil;
+    [self clearSessionSafetyControls];
     [_controlCenter makeFirstResponder:nil];
     _controlCenter.initialFirstResponder = nil;
     if (_qtControls && _qtControls->isVisible()) {
@@ -1683,6 +1745,32 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 [body addSubview:appearance];
                 y += 34;
             }
+
+            using AuroraMacSessionSafety::Options;
+            NSArray<NSString*>* safetyLabels = @[@"远程结束后自动锁屏", @"被控端静音", @"结束后恢复被控端声音"];
+            for (size_t index = 0; index < Options.size(); ++index) {
+                auto* field = [NSTextField labelWithString:safetyLabels[index]];
+                field.font = [NSFont systemFontOfSize:13];
+                field.textColor = rgb(0x19283f);
+                field.frame = NSMakeRect(8, y + 7, 190, 18);
+                [body addSubview:field];
+
+                auto* control = [[[NSSwitch alloc] initWithFrame:NSMakeRect(221, y + 4, 45, 23)] autorelease];
+                control.controlSize = NSControlSizeSmall;
+                control.identifier = [NSString stringWithUTF8String:Options[index].name];
+                control.target = self;
+                control.action = @selector(changeSessionSafety:);
+                [control setAccessibilityLabel:field.stringValue];
+                [body addSubview:control];
+                _sessionSafetySwitches[index] = control;
+                y += 31;
+            }
+            _sessionSafetyMessage = label(@"", YES);
+            _sessionSafetyRefresh = [self controlRow:@"刷新安全状态" symbol:@"arrow.clockwise"
+                y:y action:@selector(refreshSessionSafety:) tag:0 next:NO];
+            [body addSubview:_sessionSafetyRefresh];
+            y += 34;
+            [self updateSessionSafety];
             break;
         }
         }
@@ -1720,9 +1808,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_controlPage == 1 && (_bitrateMode == BitrateMode::Unchecked || _bitrateMode == BitrateMode::Retry)) {
         [self requestBitrate:AuroraBitrate::Request{}];
     }
-    if (_controlPage == 4 && privacy &&
-        (!privacy->lastStatusCheck.isValid() || privacy->lastStatusCheck.hasExpired(3000))) {
-        [self requestPrivacy:AuroraPrivacyOperation::Status];
+    if (_controlPage == 4) {
+        if (privacy && (!privacy->lastStatusCheck.isValid() || privacy->lastStatusCheck.hasExpired(3000)))
+            [self requestPrivacy:AuroraPrivacyOperation::Status];
+        [self refreshSessionSafety:nil];
     }
 }
 
@@ -1734,7 +1823,34 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)dispatchControlAction:(AuroraToolbarAction)action
 {
     [self closeControlCenter];
-    sendAction(streamWindowId, action);
+    if (action != AuroraToolbarAction::Disconnect || !privacy || !privacy->live ||
+        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) {
+        sendAction(streamWindowId, action);
+        return;
+    }
+    if (_sessionSafetyEnding) return;
+    _sessionSafetyEnding = true;
+    privacy->safetyEnding = true;
+
+    // Only the user's Disconnect action comes through this path. Transport
+    // loss and the automatic handoff can still resume the same host policy.
+    const auto sessionId = _sessionSafetyId;
+    const auto windowId = streamWindowId;
+    const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
+    QThreadPool::globalInstance()->start([weak, sessionId, windowId] {
+        const auto session = weak.lock();
+        if (!session || !session->live) return;
+        runSessionSafety(*session, sessionId, QStringLiteral("finish"), 1200);
+        const auto mainLoop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
+            const auto current = weak.lock();
+            if (!current || !current->live) return;
+            auto* toolbar = auroraToolbar(nativeWindow(SDL_GetWindowFromID(windowId)));
+            if (!toolbar || toolbar->privacy != current || toolbar->_sessionSafetyId != sessionId) return;
+            sendAction(windowId, AuroraToolbarAction::Disconnect);
+        });
+        CFRunLoopWakeUp(mainLoop);
+    });
 }
 
 - (void)showFullscreenDetails:(id)sender
@@ -1917,6 +2033,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _controlCenter.initialFirstResponder = nil;
     if (_qtControls) _qtControls->hide();
     qtControlsVisible = false;
+    [self clearSessionSafetyControls];
     root.subviews = @[];
     root.layer.cornerRadius = 13;
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -2516,6 +2633,139 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     });
 }
 
+- (void)configureSessionSafety
+{
+    if (privacy && !privacy->target.program.isEmpty()) {
+        static const QRegularExpression sessionIdPattern(QStringLiteral(R"(\A[0-9a-f]{32}\z)"));
+        const auto sessionId = privacy->target.environment.value(QStringLiteral("AURORA_STREAM_SAFETY_SESSION"));
+        if (sessionIdPattern.match(sessionId).hasMatch())
+            _sessionSafetyId = sessionId;
+    }
+    for (const auto& option : AuroraMacSessionSafety::Options) {
+        _sessionSafety.insert(QLatin1String(option.value), false);
+        _sessionSafety.insert(QLatin1String(option.available), false);
+    }
+    _sessionSafety.insert(QStringLiteral("busy"), false);
+    _sessionSafety.insert(QStringLiteral("message"), _sessionSafetyId.isEmpty()
+        ? QStringLiteral("当前会话不支持安全设置。") : QString());
+}
+
+- (void)clearSessionSafetyControls
+{
+    _sessionSafetySwitches.fill(nil);
+    _sessionSafetyMessage = nil;
+    _sessionSafetyRefresh = nil;
+}
+
+- (BOOL)sessionSafetyPending
+{
+    return _sessionSafety.value(QStringLiteral("busy")).toBool();
+}
+
+- (void)updateSessionSafety
+{
+    using AuroraMacSessionSafety::Options;
+    if (_qtTitle) _qtTitle->setSessionSafety(_sessionSafety);
+    if (!_sessionSafetyMessage) return;
+
+    const bool busy = [self sessionSafetyPending];
+    NSArray<NSString*>* help = @[@"远控结束后锁定被控端屏幕。", @"立即静音，主控端仍可听到声音。", @"关闭此项后，被控端若已静音，结束时仍保持静音。"];
+    NSArray<NSString*>* unavailable = @[@"被控端暂不支持结束后锁屏。", @"被控端暂不支持即时静音。", @"被控端暂不支持在远控结束后保持静音。"];
+    for (size_t index = 0; index < Options.size(); ++index) {
+        auto* control = _sessionSafetySwitches[index];
+        const auto& option = Options[index];
+        control.state = _sessionSafety.value(QLatin1String(option.value)).toBool()
+            ? NSControlStateValueOn : NSControlStateValueOff;
+        const bool available = _sessionSafety.value(QLatin1String(option.available)).toBool();
+        control.enabled = !busy && available;
+        control.toolTip = available ? help[index] : unavailable[index];
+    }
+    _sessionSafetyMessage.stringValue = _sessionSafety.value(QStringLiteral("message")).toString().toNSString();
+    _sessionSafetyRefresh.enabled = !busy && !_sessionSafetyId.isEmpty() && privacy &&
+        privacy->live && !privacy->target.program.isEmpty();
+}
+
+- (void)refreshSessionSafety:(id)sender
+{
+    (void)sender;
+    [self runSessionSafetyAction:QStringLiteral("status")];
+}
+
+- (void)changeSessionSafety:(NSSwitch*)sender
+{
+    [self requestSessionSafety:QString::fromNSString(sender.identifier)
+        enabled:sender.state == NSControlStateValueOn];
+}
+
+- (void)requestSessionSafety:(const QString&)name enabled:(BOOL)enabled
+{
+    using AuroraMacSessionSafety::Options;
+    for (const auto& option : Options) {
+        if (name != QLatin1String(option.name)) continue;
+        if (_sessionSafety.value(QLatin1String(option.available)).toBool() &&
+            _sessionSafety.value(QLatin1String(option.value)).toBool() != (enabled == YES)) {
+            [self runSessionSafetyAction:QString::fromLatin1(enabled ? option.enable : option.disable)];
+        }
+        break;
+    }
+    // AppKit toggles the control before invoking its action.
+    [self updateSessionSafety];
+}
+
+- (void)runSessionSafetyAction:(const QString&)action
+{
+    const auto busyKey = QStringLiteral("busy");
+    const auto messageKey = QStringLiteral("message");
+    if (_sessionSafetyEnding || _sessionSafety.value(busyKey).toBool() || !privacy || !privacy->live ||
+        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) return;
+
+    _sessionSafety.insert(busyKey, true);
+    _sessionSafety.insert(messageKey, QStringLiteral("正在确认被控端安全状态…"));
+    [self updateSessionSafety];
+
+    const auto sessionId = _sessionSafetyId;
+    const auto windowId = streamWindowId;
+    const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
+    QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, busyKey, messageKey] {
+        const auto session = weak.lock();
+        if (!session || !session->live) return;
+        auto reply = runSessionSafety(*session, sessionId, action);
+        // Recheck a queued action with status only. Never replay a mutation.
+        for (int attempt = 0; attempt < 3 && session->live && reply == "pending"; ++attempt) {
+            QThread::msleep(250);
+            reply = runSessionSafety(*session, sessionId, QStringLiteral("status"));
+        }
+        if (!session->live) return;
+
+        const auto mainLoop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
+            const auto current = weak.lock();
+            if (!current || !current->live) return;
+            auto* toolbar = auroraToolbar(nativeWindow(SDL_GetWindowFromID(windowId)));
+            if (!toolbar || toolbar->privacy != current || toolbar->_sessionSafetyId != sessionId) return;
+
+            auto& state = toolbar->_sessionSafety;
+            QString message;
+            const auto confirmed = AuroraMacSessionSafety::confirmedSnapshot(reply);
+            if (!confirmed.isEmpty()) {
+                state = confirmed;
+            } else {
+                for (const auto& option : AuroraMacSessionSafety::Options)
+                    state.insert(QLatin1String(option.available), false);
+                if (reply == "unsupported") message = QStringLiteral("被控端不支持此会话安全设置。");
+                else if (reply == "pending") message = QStringLiteral("被控端仍在处理，请刷新安全状态。");
+                else if (reply == "rejected") message = QStringLiteral("被控端拒绝了安全设置请求。");
+                else if (reply == "failed") message = QStringLiteral("被控端未能应用安全设置。");
+                else message = QStringLiteral("暂时无法确认被控端的安全状态。");
+            }
+            state.insert(busyKey, false);
+            state.insert(messageKey, message);
+            [toolbar updateSessionSafety];
+        });
+        CFRunLoopWakeUp(mainLoop);
+    });
+}
+
 - (void)updatePrivacyMenu
 {
     if (_controlCenter.visible && _controlPage == 4) [self renderControlCenter];
@@ -2673,6 +2923,7 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
             deviceName:name.length ? name : @"远程设备" connecting:NO];
         controller->streamWindowId = SDL_GetWindowID(window);
         controller->privacy = privacy;
+        [controller configureSessionSafety];
         objc_setAssociatedObject(native, &ControllerKey, controller, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [controller release];
         [controller updateConnectionQuality:connectionPoor];
@@ -2701,7 +2952,8 @@ bool serviceAuroraQtChrome(SDL_Window* window)
 {
     auto* toolbar = auroraToolbar(nativeWindow(window));
     const bool switching = [toolbar displaySwitchPending];
-    if (!qtTitleVisible && !qtControlsVisible && !qtAppearanceVisible && !switching) return false;
+    if (!qtTitleVisible && !qtControlsVisible && !qtAppearanceVisible && !switching &&
+        ![toolbar sessionSafetyPending]) return false;
     // Cocoa's common run-loop sources flush QPA/Quick without taking native
     // NSEvents away from SDL_WaitEventTimeout's Cocoa dispatcher.
     @autoreleasepool {
@@ -2712,7 +2964,8 @@ bool serviceAuroraQtChrome(SDL_Window* window)
         if (qtTitleVisible || switching)
             [toolbar checkDisplays];
     }
-    return qtTitleVisible || qtControlsVisible || qtAppearanceVisible || [toolbar displaySwitchPending];
+    return qtTitleVisible || qtControlsVisible || qtAppearanceVisible ||
+           [toolbar displaySwitchPending] || [toolbar sessionSafetyPending];
 }
 
 bool auroraRouteLocalSessionKey(SDL_Window* window, const SDL_KeyboardEvent& key, bool captureActive)

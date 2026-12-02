@@ -71,6 +71,7 @@ struct AuroraSessionPrivacy {
     QElapsedTimer lastStatusCheck;
     bool busy = false;
     bool bitrateBusy = false;
+    bool safetyEnding = false;
     bool displayBusy = false;
     bool changeRejected = false;
 
@@ -80,7 +81,7 @@ struct AuroraSessionPrivacy {
     std::function<void()> releaseDisplayInput;
 
     bool canKeepApplication() const {
-        return live && !busy && !bitrateBusy && !displayBusy &&
+        return live && !busy && !bitrateBusy && !displayBusy && !safetyEnding &&
             (state == AuroraPrivacyState::Off || state == AuroraPrivacyState::Unsupported);
     }
 };
