@@ -2,6 +2,7 @@
 
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
+#include "streaming/auroraembedded.h"
 
 #include <Limelight.h>
 
@@ -437,7 +438,10 @@ ReadbackRetry:
     SDL_RenderSetViewport(m_Renderer, &dst);
 
     // Draw the video content itself
-    SDL_RenderCopy(m_Renderer, m_Texture, nullptr, nullptr);
+    if (SDL_RenderCopy(m_Renderer, m_Texture, nullptr, nullptr) != 0) {
+        SDL_RenderSetViewport(m_Renderer, nullptr);
+        goto Exit;
+    }
 
     // Reset the viewport to the full window for overlay rendering
     SDL_RenderSetViewport(m_Renderer, nullptr);
@@ -448,6 +452,9 @@ ReadbackRetry:
     }
 
     SDL_RenderPresent(m_Renderer);
+#if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
+    AuroraEmbeddedSession::current().noteFrameSubmitted();
+#endif
 
 Exit:
     if (swFrame != nullptr) {

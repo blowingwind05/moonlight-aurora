@@ -7,6 +7,7 @@
 
 #include "streaming/streamutils.h"
 #include "streaming/session.h"
+#include "streaming/auroraembedded.h"
 
 #include <SDL_syswm.h>
 #include <VersionHelpers.h>
@@ -546,6 +547,9 @@ void D3D11VARenderer::renderFrame(AVFrame* frame)
     // Present according to the decoder parameters
     hr = m_SwapChain->Present(0, flags);
 #ifdef AURORA_STREAM_RUNTIME
+    // Some drivers defer presentation while the connection view covers the video HWND.
+    if (hr == S_OK || hr == DXGI_STATUS_OCCLUDED)
+        AuroraEmbeddedSession::current().noteFrameSubmitted();
     uint32_t frameNumber;
     UINT presentId;
     if (hr == S_OK && auroraVideoFrameNumber(frame, frameNumber) &&

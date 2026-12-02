@@ -8,6 +8,7 @@
 #include "../ffmpeg.h"
 #include <streaming/streamutils.h>
 #include <streaming/session.h>
+#include <streaming/auroraembedded.h>
 
 #include <SDL_syswm.h>
 
@@ -1205,6 +1206,10 @@ void DXVA2Renderer::renderFrame(AVFrame *frame)
             SDL_Delay(1);
         }
     } while (hr == D3DERR_WASSTILLDRAWING);
+#ifdef AURORA_STREAM_RUNTIME
+    if (hr == S_OK || hr == S_PRESENT_OCCLUDED)
+        AuroraEmbeddedSession::current().noteFrameSubmitted();
+#endif
     if (FAILED(hr)) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "PresentEx() failed: %x",

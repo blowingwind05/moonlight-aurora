@@ -2279,12 +2279,18 @@ void Session::execInternal()
                 });
             }
         }
-        if (isEmbedded && SDL_TICKS_PASSED(SDL_GetTicks(), nextEmbeddedPoll)) {
-            if (embedded.stopRequested()) {
-                goto DispatchDeferredCleanup;
+        if (isEmbedded) {
+            if (SDL_TICKS_PASSED(SDL_GetTicks(), nextEmbeddedPoll)) {
+                if (embedded.stopRequested()) {
+                    goto DispatchDeferredCleanup;
+                }
+                embedded.resize();
+                nextEmbeddedPoll = SDL_GetTicks() + 80;
             }
-            embedded.resize();
-            nextEmbeddedPoll = SDL_GetTicks() + 80;
+            if (!embedded.videoRevealed()) {
+                embedded.revealVideo();
+                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            }
         }
 #endif
 #ifdef AURORA_STREAM_RUNTIME
@@ -2307,6 +2313,9 @@ void Session::execInternal()
         // issues that could cause indefinite timeouts, delayed joystick detection,
         // and other problems.
         int eventTimeout = isEmbedded ? 80 : 1000;
+#if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
+        if (isEmbedded && !embedded.videoRevealed()) eventTimeout = 16;
+#endif
 #ifdef AURORA_STREAM_RUNTIME
         if (m_AuroraDisplayBarrier.pending()) eventTimeout = 16;
 #endif
@@ -2610,11 +2619,6 @@ void Session::execInternal()
                     m_InputHandler->setCaptureActive(true);
                     needsPostDecoderCreationCapture = false;
                 }
-#if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
-                if (isEmbedded) {
-                    embedded.ready();
-                }
-#endif
             }
 
             // Request an IDR frame to complete the reset

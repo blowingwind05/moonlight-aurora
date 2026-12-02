@@ -193,7 +193,7 @@ NSColor* rgb(unsigned color)
     self.window.delegate = self;
     NSView* content = self.window.contentView;
     content.wantsLayer = YES;
-    content.layer.backgroundColor = rgb(0xf9fafc).CGColor;
+    content.layer.backgroundColor = NSColor.whiteColor.CGColor;
 
     _title = [NSTextField labelWithString:@""];
     _title.font = [NSFont systemFontOfSize:18 weight:NSFontWeightSemibold];

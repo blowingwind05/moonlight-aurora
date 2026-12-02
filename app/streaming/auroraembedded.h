@@ -10,6 +10,8 @@
 #include <QPointer>
 #include <QWindow>
 
+#include <atomic>
+
 class AuroraEmbeddedSession
 {
 public:
@@ -70,7 +72,7 @@ public:
         windowClass.lpfnWndProc = DefWindowProcW;
         windowClass.hInstance = instance;
         windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // Arrow
-        windowClass.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        windowClass.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
         windowClass.lpszClassName = L"AuroraEmbeddedStreamSurface";
         if (!RegisterClassW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
             m_AttachmentFailed = true;
@@ -123,8 +125,12 @@ public:
 
     void show(SDL_Window* window)
     {
-        ShowWindow(m_Window, SW_SHOWNOACTIVATE);
-        if (m_ConnectionView) m_ConnectionView->hide();
+        // Keep the connection view above the renderer while the first frame is prepared.
+        if (!SetWindowPos(m_Window, HWND_BOTTOM, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+            ShowWindow(m_Window, SW_SHOWNOACTIVATE);
+            if (m_ConnectionView) m_ConnectionView->raise();
+        }
 
         // A foreign SDL window may already be marked shown. Queue the initial
         // decoder setup explicitly even when Windows doesn't send a show event.
@@ -146,7 +152,23 @@ public:
         }
     }
 
-    void ready() const { SetEvent(m_Ready); }
+    // Renderers may submit their first frame on a separate thread.
+    void noteFrameSubmitted()
+    {
+        if (enabled() && !m_FrameSubmitted.load())
+            m_FrameSubmitted.store(true);
+    }
+
+    bool videoRevealed() const { return m_VideoRevealed; }
+
+    void revealVideo()
+    {
+        if (m_VideoRevealed || !m_FrameSubmitted.load()) return;
+        m_VideoRevealed = true;
+        if (m_ConnectionView) m_ConnectionView->hide();
+        SetEvent(m_Ready);
+    }
+
     void toggleFullscreen() const { SetEvent(m_Fullscreen); }
     void minimize() const { PostMessageW(GetAncestor(m_Parent, GA_ROOT), WM_SYSCOMMAND, SC_MINIMIZE, 0); }
 
@@ -201,6 +223,8 @@ private:
     HANDLE m_Ready = nullptr;
     HANDLE m_Stop = nullptr;
     HANDLE m_Fullscreen = nullptr;
+    std::atomic_bool m_FrameSubmitted{false};
+    bool m_VideoRevealed = false;
     bool m_AttachmentFailed = false;
 };
 
