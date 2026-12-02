@@ -278,6 +278,19 @@ namespace {
 }
 @end
 
+@interface AuroraQtDisplayTabFooter : NSView
+@end
+
+@implementation AuroraQtDisplayTabFooter
+- (NSView*)hitTest:(NSPoint)point { return nil; }
+
+- (void)drawRect:(NSRect)dirtyRect
+{
+    [rgb(0xffffff) setFill];
+    NSRectFill(dirtyRect);
+}
+@end
+
 @interface AuroraFocusButton : NSButton {
     BOOL _showsKeyboardFocus;
 }
@@ -833,6 +846,7 @@ namespace {
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
+    AuroraQtDisplayTabFooter* _qtDisplayTabFooter;
     QVariantMap _displayState;
     AuroraDisplayControls::DisplaySwitch _displaySwitch;
     QElapsedTimer _lastDisplayProbe;
@@ -1074,6 +1088,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _qtTitle->setSessionSafety(_sessionSafety);
     QObject::connect(_qtTitle, &QQuickWindow::frameSwapped, _qtTitle, [self] {
         _qtTitleHasFrame = YES;
+        [self positionDisplayTab:nil];
     }, Qt::QueuedConnection);
     QObject::connect(_qtTitle, &QQuickWindow::sceneGraphError, _qtTitle, [self](QQuickWindow::SceneGraphError, const QString&) {
         _qtTitleFailed = YES;
@@ -1087,6 +1102,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)hideQtTitleBar
 {
+    _qtDisplayTabFooter.hidden = YES;
     if (!_qtTitle) return;
     qtTitleVisible = false;
     _qtTitleProbe.invalidate();
@@ -1096,6 +1112,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)destroyQtTitleBar
 {
+    [_qtDisplayTabFooter removeFromSuperviewWithoutNeedingDisplay];
+    [_qtDisplayTabFooter release];
+    _qtDisplayTabFooter = nil;
     if (!_qtTitle) return;
     qtTitleVisible = false;
     _qtTitleHost.quick = nullptr;
@@ -1246,9 +1265,50 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                               BrandSize, BrandSize);
 }
 
+- (void)positionQtDisplayTabFooter
+{
+    NSView* view = _qtTitleHost.quickView;
+    NSView* frameView = _window.contentView;
+    if (!view || !frameView || view.window != _window || view.hiddenOrHasHiddenAncestor ||
+        !_window.toolbar.visible || [self fullscreenTransitioning] || _nativeFullscreen ||
+        (_window.styleMask & NSWindowStyleMaskFullScreen)) {
+        _qtDisplayTabFooter.hidden = YES;
+        return;
+    }
+
+    const auto tab = _qtTitle->activeDisplayTabRect();
+    const NSRect tabInWindow = [view convertRect:cocoaAnchor(view, tab) toView:nil];
+    const CGFloat bottom = NSMaxY(_window.contentLayoutRect);
+    const CGFloat gap = NSMinY(tabInWindow) - bottom;
+    if (tab.isEmpty() || gap <= 0 || gap >= GroupHeight) {
+        _qtDisplayTabFooter.hidden = YES;
+        return;
+    }
+
+    // Fill only the AppKit toolbar's padding below the Qt tab; leave video and hit targets in place.
+    while (frameView.superview) frameView = frameView.superview;
+    const NSRect foot = [frameView convertRect:NSMakeRect(NSMinX(tabInWindow), bottom, NSWidth(tabInWindow), gap)
+                                       fromView:nil];
+    if (!_qtDisplayTabFooter) {
+        _qtDisplayTabFooter = [[AuroraQtDisplayTabFooter alloc] initWithFrame:foot];
+        _qtDisplayTabFooter.identifier = @"AuroraQtDisplayTabFooter";
+    }
+    if (_qtDisplayTabFooter.superview != frameView) {
+        [_qtDisplayTabFooter removeFromSuperviewWithoutNeedingDisplay];
+        [frameView addSubview:_qtDisplayTabFooter positioned:NSWindowAbove relativeTo:nil];
+    }
+    if (!NSEqualRects(_qtDisplayTabFooter.frame, foot)) _qtDisplayTabFooter.frame = foot;
+    if (_qtDisplayTabFooter.hidden) _qtDisplayTabFooter.hidden = NO;
+}
+
 - (void)positionDisplayTab:(NSNotification*)notification
 {
-    if (_qtTitle || [self fullscreenTransitioning] || _nativeFullscreen ||
+    if (_qtTitle) {
+        _display.hidden = YES;
+        [self positionQtDisplayTabFooter];
+        return;
+    }
+    if ([self fullscreenTransitioning] || _nativeFullscreen ||
         (_window.styleMask & NSWindowStyleMaskFullScreen) || !_window.toolbar.visible ||
         _context.window != _window || _context.hiddenOrHasHiddenAncestor ||
         !NSContainsRect(_context.visibleRect, _displaySlot)) {
