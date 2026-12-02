@@ -591,7 +591,9 @@ QByteArray NvHTTP::sendAuroraPrivacyAppearance(const QString& action, const QByt
     }
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     if (status == 204 && reply->bytesAvailable() == 0) {
-        return read ? QByteArrayLiteral("default") : QByteArrayLiteral("saved");
+        if (read) return QByteArrayLiteral("default");
+        return reply->rawHeader("X-Aurora-Privacy-Apply") == "live-update"
+            ? QByteArrayLiteral("saved-live") : QByteArrayLiteral("saved");
     }
     if (read && status == 200 && reply->header(QNetworkRequest::ContentTypeHeader).toString() == "image/png") {
         const auto image = reply->read(limit + 1);

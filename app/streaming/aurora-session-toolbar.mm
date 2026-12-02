@@ -830,7 +830,6 @@ namespace {
     QVariantMap _sessionSafety;
     std::array<NSSwitch*, AuroraMacSessionSafety::Options.size()> _sessionSafetySwitches;
     NSTextField* _sessionSafetyMessage;
-    NSButton* _sessionSafetyRefresh;
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
@@ -888,7 +887,6 @@ namespace {
 - (void)clearSessionSafetyControls;
 - (BOOL)sessionSafetyPending;
 - (void)updateSessionSafety;
-- (void)refreshSessionSafety:(id)sender;
 - (void)changeSessionSafety:(NSSwitch*)sender;
 - (void)requestSessionSafety:(const QString&)option enabled:(BOOL)enabled;
 - (void)runSessionSafetyAction:(const QString&)action;
@@ -1765,10 +1763,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 y += 31;
             }
             _sessionSafetyMessage = label(@"", YES);
-            _sessionSafetyRefresh = [self controlRow:@"刷新安全状态" symbol:@"arrow.clockwise"
-                y:y action:@selector(refreshSessionSafety:) tag:0 next:NO];
-            [body addSubview:_sessionSafetyRefresh];
-            y += 34;
             [self updateSessionSafety];
             break;
         }
@@ -1810,7 +1804,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_controlPage == 4) {
         if (privacy && (!privacy->lastStatusCheck.isValid() || privacy->lastStatusCheck.hasExpired(3000)))
             [self requestPrivacy:AuroraPrivacyOperation::Status];
-        [self refreshSessionSafety:nil];
+        [self runSessionSafetyAction:QStringLiteral("status")];
     }
 }
 
@@ -2047,6 +2041,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _appearanceEditor->capability(false, storage ? QStringLiteral("读取被控设备的已保存样式…")
                                                 : QStringLiteral("无法创建本地屏保预览。"));
     _appearanceEditor->begin(QString::fromNSString(_device.stringValue), AuroraMacPrivacyAppearanceView::defaultStyle());
+    _appearanceEditor->rootObject()->setProperty("screensaverActive", privacy->state == AuroraPrivacyState::On);
     if (storage) [self runPrivacyAppearance:AuroraPrivacyAppearanceAction::Read request:0 file:QString()];
 }
 
@@ -2198,8 +2193,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                     editor->capability(false, state == State::Unsupported ? unsupported
                         : QStringLiteral("当前无法读取被控设备的屏保设置。"));
                 }
-            } else if (state == State::Saved) {
-                editor->finishSave(request, QStringLiteral("saved"), QString());
+            } else if (state == State::Saved || state == State::SavedLive) {
+                editor->finishSave(request, QStringLiteral("saved"), state == State::SavedLive
+                    ? QStringLiteral("样式已保存，正在更新当前屏保。")
+                    : QStringLiteral("样式已保存，下次开启隐私屏保时生效。"));
             } else if (state == State::Unconfirmed) {
                 editor->finishSave(request, QStringLiteral("unconfirmed"),
                     QStringLiteral("保存结果待确认。重新打开设置可核对设备上的样式。"));
@@ -2653,7 +2650,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     _sessionSafetySwitches.fill(nil);
     _sessionSafetyMessage = nil;
-    _sessionSafetyRefresh = nil;
 }
 
 - (BOOL)sessionSafetyPending
@@ -2680,14 +2676,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         control.toolTip = available ? help[index] : unavailable[index];
     }
     _sessionSafetyMessage.stringValue = _sessionSafety.value(QStringLiteral("message")).toString().toNSString();
-    _sessionSafetyRefresh.enabled = !busy && !_sessionSafetyId.isEmpty() && privacy &&
-        privacy->live && !privacy->target.program.isEmpty();
-}
-
-- (void)refreshSessionSafety:(id)sender
-{
-    (void)sender;
-    [self runSessionSafetyAction:QStringLiteral("status")];
 }
 
 - (void)changeSessionSafety:(NSSwitch*)sender
@@ -2752,7 +2740,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 for (const auto& option : AuroraMacSessionSafety::Options)
                     state.insert(QLatin1String(option.available), false);
                 if (reply == "unsupported") message = QStringLiteral("被控端不支持此会话安全设置。");
-                else if (reply == "pending") message = QStringLiteral("被控端仍在处理，请刷新安全状态。");
+                else if (reply == "pending") message = QStringLiteral("被控端仍在处理。重新打开安全面板可查看结果。");
                 else if (reply == "rejected") message = QStringLiteral("被控端拒绝了安全设置请求。");
                 else if (reply == "failed") message = QStringLiteral("被控端未能应用安全设置。");
                 else message = QStringLiteral("暂时无法确认被控端的安全状态。");

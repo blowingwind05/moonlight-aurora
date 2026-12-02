@@ -220,6 +220,7 @@ AuroraPrivacyAppearanceReply runAuroraPrivacyAppearance(const AuroraPrivacyTarge
         (read ? maxImageLine : 16) + 2, sessionLive, 20000, &editorLive, &outcome);
     if (reply == "unsupported") return {State::Unsupported, {}};
     if (!read && reply == "saved") return {State::Saved, {}};
+    if (!read && reply == "saved-live") return {State::SavedLive, {}};
     if (read && reply == "default") return {State::Default, {}};
     if (read && reply.startsWith("image=")) {
         const auto payload = reply.mid(6);

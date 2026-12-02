@@ -46,7 +46,7 @@ QByteArray runAuroraBitrateCommand(const AuroraPrivacyTarget& target, const Auro
                                   const std::atomic<bool>& live);
 
 enum class AuroraPrivacyAppearanceAction { Read, Reset, Save };
-enum class AuroraPrivacyAppearanceState { Default, Image, Saved, Unsupported, Failed, Unconfirmed };
+enum class AuroraPrivacyAppearanceState { Default, Image, Saved, SavedLive, Unsupported, Failed, Unconfirmed };
 
 struct AuroraPrivacyAppearanceReply {
     AuroraPrivacyAppearanceState state = AuroraPrivacyAppearanceState::Failed;
