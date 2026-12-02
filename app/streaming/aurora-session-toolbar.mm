@@ -1699,7 +1699,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             choice(@"音频配置", @"audio-config", @[@"立体声", @"5.1 环绕声", @"7.1 环绕声"],
                    @[@"stereo", @"5.1-surround", @"7.1-surround"]);
             toggle(@"远端扬声器静音", @"audio-on-host", YES);
-            toggle(@"失焦静音", @"mute-on-focus-loss");
             break;
         case 3:
             choice(@"鼠标模式", @"absolute-mouse", @[@"桌面指针", @"锁定鼠标"], @[@"on", @"off"]);
