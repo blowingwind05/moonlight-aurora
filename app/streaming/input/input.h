@@ -122,6 +122,11 @@ public:
 
     void updatePointerRegionLock();
 
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+    void setSwapMouseButtons(bool enabled);
+    void setReverseScrollDirection(bool enabled);
+#endif
+
     static
     QString getUnmappedGamepads();
 

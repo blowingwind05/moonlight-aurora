@@ -46,6 +46,24 @@ namespace {
     bool qtTitleVisible = false;
     bool qtAppearanceVisible = false;
 
+    bool playbackReconfigurationKey(const QByteArray& key)
+    {
+        return key == "resolution" || key == "fps" || key == "video-codec" || key == "hdr" ||
+               key == "audio-config" || key == "audio-on-host" || key == "bitrate" || key == "absolute-mouse";
+    }
+
+    QByteArray playbackReconfigurationRecord(const QByteArray& key, const QByteArray& value)
+    {
+        constexpr int recordLimit = 128;
+        const auto prefix = QByteArrayLiteral("aurora-stream-reconfigure/1\t");
+        if (!playbackReconfigurationKey(key) || value.isEmpty() ||
+            value.size() > recordLimit - prefix.size() - key.size() - 2 ||
+            !std::all_of(value.cbegin(), value.cend(), [](char c) { return c >= '!' && c <= '~'; })) {
+            return {};
+        }
+        return prefix + key + '\t' + value + '\n';
+    }
+
     // Shared by the Cocoa owner and in-flight workers. The directory survives
     // until a canceled decoder or helper has finished with its files.
     struct AppearanceEdit {
@@ -254,13 +272,14 @@ namespace {
         return info.info.cocoa.window;
     }
 
-    void sendAction(Uint32 windowId, AuroraToolbarAction action)
+    void sendAction(Uint32 windowId, AuroraToolbarAction action, bool enabled = false)
     {
         SDL_Event event = {};
         event.type = SDL_USEREVENT;
         event.user.timestamp = SDL_GetTicks();
         event.user.windowID = windowId;
         event.user.code = static_cast<Sint32>(action);
+        event.user.data1 = reinterpret_cast<void*>(quintptr(enabled));
         if (SDL_PushEvent(&event) != 1) {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Could not enqueue Aurora toolbar action");
         }
@@ -954,6 +973,10 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     NSTextField* _bitrateLabel;
     NSTextField* _bitrateFeedback;
     NSSlider* _bitrateSlider;
+    NSSwitch* _swapMouseButtonsSwitch;
+    NSSwitch* _reverseScrollDirectionSwitch;
+    NSTextField* _reconfigurationFeedback;
+    bool _reconfigurationRequested;
     BitrateMode _bitrateMode;
     QByteArray _bitrateSession;
     quint32 _bitrateRevision;
@@ -1004,6 +1027,11 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)flushCaptureGain;
 - (void)updateCaptureGainConfirmation;
 - (void)updateBitrateControls;
+- (BOOL)canRequestPlaybackReconfiguration;
+- (void)requestPlaybackReconfiguration:(NSString*)value forKey:(NSString*)key;
+- (void)playbackReconfigurationDenied;
+- (void)confirmInputSetting:(AuroraToolbarAction)action enabled:(BOOL)enabled;
+- (void)requestBitrateReconfiguration:(int)kbps;
 - (void)requestBitrate:(const AuroraBitrate::Request&)request;
 - (void)finishBitrateRequest:(const AuroraBitrate::Request&)request reply:(const QByteArray&)reply;
 - (void)closeControlCenter;
@@ -1724,6 +1752,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _bitrateLabel = nil;
     _bitrateFeedback = nil;
     _bitrateSlider = nil;
+    _swapMouseButtonsSwitch = nil;
+    _reverseScrollDirectionSwitch = nil;
+    _reconfigurationFeedback = nil;
     _captureGainSlider = nil;
     _captureGainLabel = nil;
     [self clearSessionSafetyControls];
@@ -1798,6 +1829,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         button.action = @selector(changeControlSwitch:);
         button.enabled = _preferences != nil;
         [button setAccessibilityLabel:title];
+        if ([key isEqualToString:@"mouse-buttons-swap"])
+            _swapMouseButtonsSwitch = button;
+        else if ([key isEqualToString:@"reverse-scroll-direction"])
+            _reverseScrollDirectionSwitch = button;
         [body addSubview:button];
         y += 31;
     };
@@ -1820,13 +1855,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             static_cast<NSInteger>(AuroraToolbarAction::Disconnect));
     } else {
         row(titles[_controlPage - 1], @"arrow.left", @selector(openControlPage:), 0);
-        if (_controlPage != 4 && (_controlPage != 2 || !_captureGain.confirmed)) {
-            auto* note = [NSTextField labelWithString:@"下次连接生效"];
+        if (_controlPage != 4) {
+            auto* note = [NSTextField labelWithString:_reconfigurationRequested ? @"正在应用设置…" : @""];
             note.font = [NSFont systemFontOfSize:11];
             note.textColor = rgb(0x526176);
-            note.frame = NSMakeRect(167, 9, 99, 18);
+            note.frame = NSMakeRect(86, 9, 180, 18);
             note.alignment = NSTextAlignmentRight;
             [body addSubview:note];
+            _reconfigurationFeedback = note;
         }
         switch (_controlPage) {
         case 1: {
@@ -1882,7 +1918,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 [body addSubview:gain];
                 _captureGainSlider = gain;
                 y += 29;
-                label(@"音频配置下次连接生效", YES);
             }
             choice(@"音频配置", @"audio-config", @[@"立体声", @"5.1 环绕声", @"7.1 环绕声"],
                    @[@"stereo", @"5.1-surround", @"7.1-surround"]);
@@ -2417,14 +2452,89 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)changeControlChoice:(AuroraToolbarButton*)sender
 {
-    [self saveControlValue:sender.identifier forKey:sender.superview.identifier];
+    auto* key = sender.superview.identifier;
+    if (!key) return;
+    if (playbackReconfigurationKey(QString::fromNSString(key).toUtf8())) {
+        if (![_preferences[key] isEqualToString:sender.identifier])
+            [self requestPlaybackReconfiguration:sender.identifier forKey:key];
+        return;
+    }
+    [self saveControlValue:sender.identifier forKey:key];
     for (AuroraToolbarButton* option in sender.superview.subviews) [option selectOption:option == sender];
 }
 
 - (void)changeControlSwitch:(NSSwitch*)sender
 {
-    BOOL enabled = (sender.state == NSControlStateValueOn) != ([sender.identifier isEqualToString:@"audio-on-host"]);
-    [self saveControlValue:enabled ? @"on" : @"off" forKey:sender.identifier];
+    auto* key = sender.identifier;
+    if (!key) return;
+    const BOOL inverted = [key isEqualToString:@"audio-on-host"];
+    const BOOL enabled = (sender.state == NSControlStateValueOn) != inverted;
+    const bool swap = sender == _swapMouseButtonsSwitch;
+    const bool reverse = sender == _reverseScrollDirectionSwitch;
+    if (swap || reverse) {
+        sendAction(streamWindowId, swap ? AuroraToolbarAction::SwapMouseButtons :
+                   AuroraToolbarAction::ReverseScrollDirection, enabled);
+    } else if (playbackReconfigurationKey(QString::fromNSString(key).toUtf8())) {
+        [self requestPlaybackReconfiguration:enabled ? @"on" : @"off" forKey:key];
+    } else {
+        [self saveControlValue:enabled ? @"on" : @"off" forKey:key];
+        return;
+    }
+    // AppKit changes the switch before calling its action. Wait for application.
+    sender.state = ([_preferences[key] isEqualToString:@"on"] != inverted)
+        ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (BOOL)canRequestPlaybackReconfiguration
+{
+    // SwitchChannel is also the parent's ability to stop this worker for a safe resume.
+    return privacy && privacy->live && !privacy->target.program.isEmpty() && !_sessionSafetyEnding &&
+           qEnvironmentVariableIntValue("AURORA_STREAM_ROUTE_SWITCH") == 1;
+}
+
+- (void)requestPlaybackReconfiguration:(NSString*)value forKey:(NSString*)key
+{
+    if (!key || !value) return;
+    if (_reconfigurationRequested) {
+        _reconfigurationFeedback.stringValue = @"正在应用设置…";
+        return;
+    }
+    if (![self canRequestPlaybackReconfiguration]) {
+        _reconfigurationFeedback.stringValue = @"当前无法安全重连，设置未更改";
+        return;
+    }
+    if ([self captureGainPending]) {
+        _reconfigurationFeedback.stringValue = @"请等待当前会话操作完成";
+        return;
+    }
+    if (!privacy->canKeepApplication()) {
+        const auto state = privacy->state;
+        _reconfigurationFeedback.stringValue = state == AuroraPrivacyState::Off || state == AuroraPrivacyState::Unsupported
+            ? @"请等待当前会话操作完成" : @"请关闭隐私保护并确认状态";
+        return;
+    }
+    const auto line = playbackReconfigurationRecord(QString::fromNSString(key).toUtf8(), QString::fromNSString(value).toUtf8());
+    if (!line.isEmpty()) {
+        const auto size = static_cast<size_t>(line.size());
+        _reconfigurationRequested = std::fwrite(line.constData(), 1, size, stdout) == size && std::fflush(stdout) == 0;
+    }
+    _reconfigurationFeedback.stringValue = _reconfigurationRequested ? @"正在应用设置…" : @"请求发送失败，设置未更改";
+}
+
+- (void)playbackReconfigurationDenied
+{
+    if (!std::exchange(_reconfigurationRequested, false)) return;
+    _reconfigurationFeedback.stringValue = [self captureGainPending]
+        ? @"请等待当前会话操作完成" : @"当前无法安全重连，设置未更改";
+}
+
+- (void)confirmInputSetting:(AuroraToolbarAction)action enabled:(BOOL)enabled
+{
+    const bool swap = action == AuroraToolbarAction::SwapMouseButtons;
+    auto* key = swap ? @"mouse-buttons-swap" : @"reverse-scroll-direction";
+    [self saveControlValue:enabled ? @"on" : @"off" forKey:key];
+    auto* control = swap ? _swapMouseButtonsSwitch : _reverseScrollDirectionSwitch;
+    control.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)checkCaptureGain
@@ -2507,6 +2617,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
     const int kbps = static_cast<int>(std::lround(sender.doubleValue * 2)) * 500;
     if (_bitrateMode == BitrateMode::Live) {
+        if (kbps > _bitrateMaximumKbps && [self canRequestPlaybackReconfiguration]) {
+            [self requestBitrateReconfiguration:kbps];
+            return;
+        }
         const int requested = sender.doubleValue >= sender.maxValue ?
             _bitrateMaximumKbps : std::min(kbps, _bitrateMaximumKbps);
         if (requested != _bitrateRequestedKbps) {
@@ -2514,10 +2628,16 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         } else {
             [self updateBitrateControls];
         }
-    } else if (_bitrateMode == BitrateMode::SavedOnly) {
-        [self saveControlValue:[NSString stringWithFormat:@"%d", kbps] forKey:@"bitrate"];
-        [self updateBitrateControls];
+    } else if (_bitrateMode == BitrateMode::SavedOnly || _bitrateMode == BitrateMode::Retry) {
+        [self requestBitrateReconfiguration:kbps];
     }
+}
+
+- (void)requestBitrateReconfiguration:(int)kbps
+{
+    [self updateBitrateControls];
+    if (kbps >= AuroraBitrate::MinRequestedKbps && kbps <= AuroraBitrate::MaxKbps)
+        [self requestPlaybackReconfiguration:[NSString stringWithFormat:@"%d", kbps] forKey:@"bitrate"];
 }
 
 - (void)updateBitrateControls
@@ -2525,22 +2645,21 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!_bitrateSlider) return;
 
     const int requested = _bitrateRequestedKbps ? _bitrateRequestedKbps : [_preferences[@"bitrate"] intValue];
-    const int maximum = _bitrateMaximumKbps ? _bitrateMaximumKbps : AuroraBitrate::MaxKbps;
+    const BOOL reconfigure = [self canRequestPlaybackReconfiguration];
+    const int maximum = reconfigure || !_bitrateMaximumKbps ? AuroraBitrate::MaxKbps : _bitrateMaximumKbps;
     _bitrateSlider.maxValue = maximum / 1000.0;
     _bitrateSlider.doubleValue = requested / 1000.0;
     const bool busy = privacy && privacy->bitrateBusy;
     _bitrateSlider.enabled = !busy && (_bitrateMode == BitrateMode::Live ||
-        (_bitrateMode == BitrateMode::SavedOnly && _preferences));
+        ((_bitrateMode == BitrateMode::SavedOnly || _bitrateMode == BitrateMode::Retry) && _preferences));
     _bitrateLabel.stringValue = requested > 0 ? [NSString stringWithFormat:@"%.1f Mbps", requested / 1000.0] : @"—";
 
     if (busy || _bitrateMode == BitrateMode::Unchecked) {
         _bitrateFeedback.stringValue = _bitrateMode == BitrateMode::Live ? @"正在应用实时码率…" : @"正在查询实时码率…";
     } else if (_bitrateMode == BitrateMode::Live) {
         _bitrateFeedback.stringValue = [NSString stringWithFormat:@"实时编码器：%d kbps", _bitrateEncoderKbps];
-    } else if (_bitrateMode == BitrateMode::SavedOnly) {
-        _bitrateFeedback.stringValue = @"此项下次连接生效";
     } else {
-        _bitrateFeedback.stringValue = @"未确认实时码率，重新打开画质页查询";
+        _bitrateFeedback.stringValue = reconfigure ? @"调整码率会尝试重新连接" : @"当前无法确认实时码率";
     }
 }
 
@@ -2581,6 +2700,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)finishBitrateRequest:(const AuroraBitrate::Request&)request reply:(const QByteArray&)reply
 {
     AuroraBitrate::Confirmation confirmed;
+    const bool restartUnsupported = reply == "unsupported" && request.setting();
     // Keep a status retry bound to the same server session token.
     if (AuroraBitrate::parseConfirmation(request, reply, confirmed) && (_bitrateSession.isEmpty() ||
             (confirmed.session == _bitrateSession && confirmed.revision >= _bitrateRevision))) {
@@ -2593,12 +2713,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         if (request.setting()) {
             [self saveControlValue:[NSString stringWithFormat:@"%d", _bitrateRequestedKbps] forKey:@"bitrate"];
         }
-    } else if (reply == "unsupported" && !request.setting()) {
+    } else if (reply == "unsupported" && (!request.setting() || restartUnsupported)) {
         _bitrateMode = BitrateMode::SavedOnly;
     } else {
         _bitrateMode = BitrateMode::Retry;
     }
-    if (_controlCenter.visible && _controlPage == 1) {
+    if (restartUnsupported) {
+        [self requestBitrateReconfiguration:request.kbps.toInt()];
+    } else if (_controlCenter.visible && _controlPage == 1) {
         [self updateBitrateControls];
         if (request.setting() && _bitrateMode == BitrateMode::Retry) {
             [self requestBitrate:AuroraBitrate::Request{}];
@@ -3321,4 +3443,19 @@ void closeAuroraFullscreenControls(SDL_Window* window)
 void setAuroraSessionToolbarConnectionQuality(SDL_Window* window, bool poor)
 {
     [auroraToolbar(nativeWindow(window)) updateConnectionQuality:poor];
+}
+
+void confirmAuroraSessionInputSetting(SDL_Window* window, AuroraToolbarAction action, bool enabled)
+{
+    [auroraToolbar(nativeWindow(window)) confirmInputSetting:action enabled:enabled];
+}
+
+bool auroraSessionCaptureGainPending(SDL_Window* window)
+{
+    return [auroraToolbar(nativeWindow(window)) captureGainPending];
+}
+
+void notifyAuroraPlaybackReconfigurationDenied(SDL_Window* window)
+{
+    [auroraToolbar(nativeWindow(window)) playbackReconfigurationDenied];
 }

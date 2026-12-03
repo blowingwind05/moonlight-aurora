@@ -2216,9 +2216,12 @@ void Session::execInternal()
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
     using namespace Aurora::StreamSession;
     pollfd routeSwitchInput{qEnvironmentVariableIntValue(SwitchChannel) == 1 ? STDIN_FILENO : -1, POLLIN, 0};
+    constexpr char reconfigureDenied[] = "aurora-route-switch/1,deny\n";
+    static_assert(sizeof(reconfigureDenied) == sizeof(SwitchRequest));
     char routeSwitchFrame[sizeof(SwitchRequest) - 1];
     size_t routeSwitchBytes = 0;
-    const auto denyRouteSwitch = [] {
+    const auto denyRouteSwitch = [this] {
+        notifyAuroraPlaybackReconfigurationDenied(m_Window);
         std::puts(SwitchDenied);
         std::fflush(stdout);
     };
@@ -2257,6 +2260,9 @@ void Session::execInternal()
                         request.user.code = static_cast<Sint32>(AuroraToolbarAction::RouteSwitch);
                         if (SDL_PushEvent(&request) != 1)
                             denyRouteSwitch();
+                    } else if (std::memcmp(routeSwitchFrame, reconfigureDenied, sizeof(routeSwitchFrame)) == 0) {
+                        // A parent-side rejection leaves the existing playback and pipe running.
+                        notifyAuroraPlaybackReconfigurationDenied(m_Window);
                     } else {
                         routeSwitchInput.fd = -1;
                         denyRouteSwitch();
@@ -2370,7 +2376,8 @@ void Session::execInternal()
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
             case static_cast<Sint32>(AuroraToolbarAction::RouteSwitch):
                 if (!m_Preferences->quitAppAfter && !m_TransportLost.load() &&
-                    m_AuroraPrivacy && m_AuroraPrivacy->canKeepApplication()) {
+                    m_AuroraPrivacy && m_AuroraPrivacy->canKeepApplication() &&
+                    !auroraSessionCaptureGainPending(m_Window)) {
                     m_RouteSwitched = true;
                     goto DispatchDeferredCleanup;
                 }
@@ -2402,6 +2409,18 @@ void Session::execInternal()
                 if (event.user.windowID == SDL_GetWindowID(m_Window)) {
                     m_InputHandler->setCaptureActive(false);
                     m_InputHandler->raiseAllKeys();
+                }
+                break;
+            case static_cast<Sint32>(AuroraToolbarAction::SwapMouseButtons):
+            case static_cast<Sint32>(AuroraToolbarAction::ReverseScrollDirection):
+                if (event.user.windowID == SDL_GetWindowID(m_Window)) {
+                    const auto action = static_cast<AuroraToolbarAction>(event.user.code);
+                    const bool enabled = event.user.data1 != nullptr;
+                    if (action == AuroraToolbarAction::SwapMouseButtons)
+                        m_InputHandler->setSwapMouseButtons(enabled);
+                    else
+                        m_InputHandler->setReverseScrollDirection(enabled);
+                    confirmAuroraSessionInputSetting(m_Window, action, enabled);
                 }
                 break;
             case static_cast<Sint32>(AuroraToolbarAction::ConnectionQualityChanged):

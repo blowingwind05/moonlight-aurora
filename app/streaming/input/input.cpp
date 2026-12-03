@@ -284,6 +284,18 @@ void SdlInputHandler::notifyMouseLeave()
 }
 
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+void SdlInputHandler::setSwapMouseButtons(bool enabled)
+{
+    if (m_SwapMouseButtons == enabled) return;
+    raiseAllMouseButtons();
+    m_SwapMouseButtons = enabled;
+}
+
+void SdlInputHandler::setReverseScrollDirection(bool enabled)
+{
+    m_ReverseScrollDirection = enabled;
+}
+
 void SdlInputHandler::raiseAllMouseButtons()
 {
     for (int button = BUTTON_LEFT; button <= BUTTON_X2; ++button) {

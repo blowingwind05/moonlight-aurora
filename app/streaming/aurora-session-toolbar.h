@@ -16,6 +16,8 @@ enum class AuroraToolbarAction : Sint32 {
     ConnectionQualityChanged,
     RouteSwitch,
     SyncFullscreenChrome,
+    SwapMouseButtons,
+    ReverseScrollDirection,
 };
 
 bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, bool connectionPoor,
@@ -31,6 +33,9 @@ void finishAuroraSessionToolbarFullscreenChange(SDL_Window* window, bool accepte
 void syncAuroraSessionFullscreenChrome(SDL_Window* window);
 void closeAuroraFullscreenControls(SDL_Window* window);
 void setAuroraSessionToolbarConnectionQuality(SDL_Window* window, bool poor);
+void confirmAuroraSessionInputSetting(SDL_Window* window, AuroraToolbarAction action, bool enabled);
+bool auroraSessionCaptureGainPending(SDL_Window* window);
+void notifyAuroraPlaybackReconfigurationDenied(SDL_Window* window);
 
 #ifdef __OBJC__
   #import <objc/objc.h>
