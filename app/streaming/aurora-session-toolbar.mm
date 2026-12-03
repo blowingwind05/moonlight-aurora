@@ -862,7 +862,9 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     QString _sessionSafetyId;
     bool _sessionSafetyEnding;
     QVariantMap _sessionSafety;
+    bool _audioShowsNextConnectionMute;
     std::array<NSSwitch*, AuroraMacSessionSafety::Options.size()> _sessionSafetySwitches;
+    std::array<NSSegmentedControl*, AuroraMacSessionSafety::Options.size()> _sessionSafetyChoices;
     NSTextField* _sessionSafetyMessage;
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
@@ -921,8 +923,11 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)configureSessionSafety;
 - (void)clearSessionSafetyControls;
 - (BOOL)sessionSafetyPending;
+- (BOOL)canChooseUnconfirmedSafety;
+- (BOOL)offersNextConnectionMute;
 - (void)updateSessionSafety;
 - (void)changeSessionSafety:(NSSwitch*)sender;
+- (void)chooseSessionSafety:(NSSegmentedControl*)sender;
 - (void)requestSessionSafety:(const QString&)option enabled:(BOOL)enabled;
 - (void)runSessionSafetyAction:(const QString&)action;
 - (void)updateBitrateControls;
@@ -1765,13 +1770,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             [self updateBitrateControls];
             choice(@"视频编码", @"video-codec", @[@"自动", @"H.264", @"HEVC", @"AV1"], @[@"auto", @"H.264", @"HEVC", @"AV1"]);
             toggle(@"HDR", @"hdr");
-            toggle(@"性能统计", @"performance-overlay");
             break;
         }
         case 2:
             choice(@"音频配置", @"audio-config", @[@"立体声", @"5.1 环绕声", @"7.1 环绕声"],
                    @[@"stereo", @"5.1-surround", @"7.1-surround"]);
-            toggle(@"远端扬声器静音", @"audio-on-host", YES);
+            _audioShowsNextConnectionMute = [self offersNextConnectionMute];
+            if (_audioShowsNextConnectionMute)
+                toggle(@"远端扬声器静音", @"audio-on-host", YES);
             break;
         case 3:
             choice(@"鼠标模式", @"absolute-mouse", @[@"桌面指针", @"锁定鼠标"], @[@"on", @"off"]);
@@ -1796,8 +1802,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changePrivacyMode:)];
             modes.frame = NSMakeRect(8, y, 258, 26);
             modes.focusRingType = NSFocusRingTypeNone;
+            modes.identifier = @"auroraPrivacyMode";
             modes.selectedSegment = selected;
-            modes.enabled = !busy && selected >= 0;
+            modes.enabled = hasTarget && !busy && state != AuroraPrivacyState::Unsupported;
             [modes setAccessibilityLabel:@"隐私保护"];
             [body addSubview:modes];
             y += 32;
@@ -1806,8 +1813,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             else if (!hasTarget || state == AuroraPrivacyState::Unsupported) label(@"当前会话不支持隐私保护", YES);
             else if (privacy->changeRejected) label(@"主机未切换到所选状态", YES);
             else if (selected < 0) {
-                label(@"无法确认隐私保护", YES);
-                row(@"重新检查", @"shield", @selector(refreshPrivacy:), 0);
+                label(@"隐私保护状态暂未确认，可直接选择模式。", YES);
             }
             if (auroraMacSessionChromeEnabled()) {
                 auto* appearance = [self controlRow:@"设置隐私屏保" symbol:@"photo" y:y
@@ -1835,6 +1841,15 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 [control setAccessibilityLabel:field.stringValue];
                 [body addSubview:control];
                 _sessionSafetySwitches[index] = control;
+
+                auto* choices = [NSSegmentedControl segmentedControlWithLabels:@[@"开启", @"关闭"]
+                    trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(chooseSessionSafety:)];
+                choices.frame = NSMakeRect(202, y + 4, 64, 23);
+                choices.controlSize = NSControlSizeSmall;
+                choices.identifier = control.identifier;
+                [choices setAccessibilityLabel:field.stringValue];
+                [body addSubview:choices];
+                _sessionSafetyChoices[index] = choices;
                 y += 31;
             }
             _sessionSafetyMessage = label(@"", YES);
@@ -2712,6 +2727,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _sessionSafety.insert(QLatin1String(option.available), false);
     }
     _sessionSafety.insert(QStringLiteral("busy"), false);
+    _sessionSafety.insert(QStringLiteral("confirmed"), false);
+    _sessionSafety.insert(QStringLiteral("commandAvailable"), !_sessionSafetyId.isEmpty());
     _sessionSafety.insert(QStringLiteral("message"), _sessionSafetyId.isEmpty()
         ? QStringLiteral("当前会话不支持安全设置。") : QString());
 }
@@ -2719,6 +2736,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)clearSessionSafetyControls
 {
     _sessionSafetySwitches.fill(nil);
+    _sessionSafetyChoices.fill(nil);
     _sessionSafetyMessage = nil;
 }
 
@@ -2727,13 +2745,30 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     return _sessionSafety.value(QStringLiteral("busy")).toBool();
 }
 
+- (BOOL)canChooseUnconfirmedSafety
+{
+    return !_sessionSafety.value(QStringLiteral("confirmed")).toBool() &&
+        _sessionSafety.value(QStringLiteral("commandAvailable")).toBool();
+}
+
+- (BOOL)offersNextConnectionMute
+{
+    auto* preference = _preferences[@"audio-on-host"];
+    return !_sessionSafety.value(QStringLiteral("muteAvailable")).toBool() &&
+        ![self canChooseUnconfirmedSafety] &&
+        ([preference isEqual:@"on"] || [preference isEqual:@"off"]);
+}
+
 - (void)updateSessionSafety
 {
     using AuroraMacSessionSafety::Options;
     if (_qtTitle) _qtTitle->setSessionSafety(_sessionSafety);
+    if (_controlCenter.visible && _controlPage == 2 && _audioShowsNextConnectionMute != [self offersNextConnectionMute])
+        [self renderControlCenter];
     if (!_sessionSafetyMessage) return;
 
     const bool busy = [self sessionSafetyPending];
+    const bool direct = [self canChooseUnconfirmedSafety];
     NSArray<NSString*>* help = @[@"远控结束后锁定被控端屏幕。", @"立即静音，主控端仍可听到声音。", @"关闭此项后，被控端若已静音，结束时仍保持静音。"];
     NSArray<NSString*>* unavailable = @[@"被控端暂不支持结束后锁屏。", @"被控端暂不支持即时静音。", @"被控端暂不支持在远控结束后保持静音。"];
     for (size_t index = 0; index < Options.size(); ++index) {
@@ -2742,8 +2777,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         control.state = _sessionSafety.value(QLatin1String(option.value)).toBool()
             ? NSControlStateValueOn : NSControlStateValueOff;
         const bool available = _sessionSafety.value(QLatin1String(option.available)).toBool();
+        control.hidden = direct;
         control.enabled = !busy && available;
         control.toolTip = available ? help[index] : unavailable[index];
+        auto* choices = _sessionSafetyChoices[index];
+        choices.hidden = !direct;
+        choices.enabled = direct && !busy;
+        choices.selectedSegment = -1;
+        choices.toolTip = help[index];
     }
     _sessionSafetyMessage.stringValue = _sessionSafety.value(QStringLiteral("message")).toString().toNSString();
 }
@@ -2754,13 +2795,20 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         enabled:sender.state == NSControlStateValueOn];
 }
 
+- (void)chooseSessionSafety:(NSSegmentedControl*)sender
+{
+    if (sender.enabled && sender.selectedSegment >= 0)
+        [self requestSessionSafety:QString::fromNSString(sender.identifier) enabled:sender.selectedSegment == 0];
+}
+
 - (void)requestSessionSafety:(const QString&)name enabled:(BOOL)enabled
 {
     using AuroraMacSessionSafety::Options;
+    const bool direct = [self canChooseUnconfirmedSafety];
     for (const auto& option : Options) {
         if (name != QLatin1String(option.name)) continue;
-        if (_sessionSafety.value(QLatin1String(option.available)).toBool() &&
-            _sessionSafety.value(QLatin1String(option.value)).toBool() != (enabled == YES)) {
+        if (direct || (_sessionSafety.value(QLatin1String(option.available)).toBool() &&
+            _sessionSafety.value(QLatin1String(option.value)).toBool() != (enabled == YES))) {
             [self runSessionSafetyAction:QString::fromLatin1(enabled ? option.enable : option.disable)];
         }
         break;
@@ -2811,14 +2859,22 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             const auto confirmed = AuroraMacSessionSafety::confirmedSnapshot(reply);
             if (!confirmed.isEmpty()) {
                 state = confirmed;
+                state.insert(QStringLiteral("confirmed"), true);
+                state.insert(QStringLiteral("commandAvailable"), true);
+            } else if (reply == "unsupported" && !reading) {
+                message = QStringLiteral("被控端不支持这项设置。");
             } else {
                 for (const auto& option : AuroraMacSessionSafety::Options)
                     state.insert(QLatin1String(option.available), false);
-                if (reply == "unsupported") message = QStringLiteral("被控端不支持此会话安全设置。");
+                state.insert(QStringLiteral("confirmed"), false);
+                if (reply == "unsupported") {
+                    state.insert(QStringLiteral("commandAvailable"), false);
+                    message = QStringLiteral("被控端不支持此会话安全设置。");
+                }
                 else if (reply == "pending" && !reading) message = QStringLiteral("被控端仍在处理，设置结果尚未确认。");
                 else if (reply == "rejected") message = QStringLiteral("被控端拒绝了安全设置请求。");
                 else if (reply == "failed") message = QStringLiteral("被控端未能应用安全设置。");
-                else message = QStringLiteral("暂时无法确认被控端的安全状态。");
+                else message = QStringLiteral("会话安全状态暂未确认，可直接选择设置。");
             }
             state.insert(busyKey, false);
             state.insert(messageKey, message);
@@ -2883,11 +2939,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
     const auto& choice = PrivacyChoices[selected];
     if (choice.state != privacy->state) [self requestPrivacy:choice.operation];
-}
-
-- (void)refreshPrivacy:(NSButton*)sender
-{
-    [self requestPrivacy:AuroraPrivacyOperation::Status];
 }
 
 - (void)dealloc
