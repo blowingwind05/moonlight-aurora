@@ -985,6 +985,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     NSSwitch* _swapMouseButtonsSwitch;
     NSSwitch* _reverseScrollDirectionSwitch;
     NSTextField* _reconfigurationFeedback;
+    QString _reconfigurationMessage;
     bool _reconfigurationRequested;
     BitrateMode _bitrateMode;
     QByteArray _bitrateSession;
@@ -1074,6 +1075,15 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (BOOL)routeLocalKey:(const SDL_KeyboardEvent&)key captureActive:(BOOL)captureActive;
 - (void)restoreVideoFocus;
 - (void)showControlPage:(NSInteger)page;
+- (void)activateControlPage:(NSInteger)page;
+- (void)publishControlCenterState;
+- (void)resizeQtControlCenter;
+- (void)closeControlsAndRestoreFocus;
+- (void)requestControlSetting:(const QString&)key value:(const QString&)value;
+- (void)requestControlBitrate:(int)kbps;
+- (void)requestControlGain:(int)value;
+- (void)requestControlPrivacy:(const QString&)mode;
+- (void)setControlReconfigurationMessage:(NSString*)message;
 - (void)dispatchControlAction:(AuroraToolbarAction)action;
 @end
 
@@ -1717,9 +1727,90 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     return button;
 }
 
-- (BOOL)renderQtControlHome
+- (void)publishControlCenterState
 {
-    if (_controlPage != 0 || [self fullscreenTransitioning] || !auroraMacSessionChromeEnabled()) return NO;
+    if (!_qtControls || !_qtControls->rootObject()) return;
+    QVariantMap preferences;
+    for (NSString* key in _preferences) {
+        auto* value = _preferences[key];
+        if ([value isKindOfClass:NSString.class])
+            preferences.insert(QString::fromNSString(key), QString::fromNSString(value));
+    }
+    if (_bitrateRequestedKbps > 0)
+        preferences.insert(QStringLiteral("bitrate"), QString::number(_bitrateRequestedKbps));
+    const bool canReconfigure = [self canRequestPlaybackReconfiguration];
+    const bool liveBitrate = _bitrateMode == BitrateMode::Live;
+    const bool bitrateBusy = privacy && privacy->bitrateBusy;
+    const bool hasTarget = privacy && privacy->live && !privacy->target.program.isEmpty();
+    const auto mode = hasTarget ? privacy->state : AuroraPrivacyState::Unavailable;
+    const bool privacyAvailable = hasTarget && mode != AuroraPrivacyState::Unsupported;
+    QVariantMap privacyScreen;
+    QString privacyMessage;
+    if (privacyAvailable) {
+        privacyScreen.insert(QStringLiteral("writable"), !privacy->busy && !privacy->displayBusy);
+        for (const auto& option : PrivacyChoices) {
+            if (mode == option.state)
+                privacyScreen.insert(QStringLiteral("mode"), QString::fromNSString(option.preference));
+        }
+        if (privacy->busy)
+            privacyMessage = QStringLiteral("正在确认隐私保护…");
+        else if (privacy->changeRejected)
+            privacyMessage = QStringLiteral("被控端未确认所选模式");
+    }
+    const QVariantMap gain{
+        {QStringLiteral("available"), _captureGain.confirmed.has_value()},
+        {QStringLiteral("writable"), _captureGain.confirmed.has_value() && hasTarget && !_sessionSafetyEnding},
+        {QStringLiteral("value"), _captureGain.selected.value_or(_captureGain.confirmed.value_or(0))},
+        {QStringLiteral("confirmedValue"), _captureGain.confirmed ? QVariant(*_captureGain.confirmed) : QVariant()},
+        {QStringLiteral("message"), _captureGain.unconfirmed ? QStringLiteral("被控端未确认采集音量调整。") : QString()},
+    };
+    QString feedback = _reconfigurationMessage;
+    if (feedback.isEmpty() && _controlPage == 1) {
+        if (bitrateBusy || _bitrateMode == BitrateMode::Unchecked)
+            feedback = liveBitrate ? QStringLiteral("正在应用实时码率…") : QStringLiteral("正在查询实时码率…");
+        else if (liveBitrate)
+            feedback = QStringLiteral("实时编码器 %1 kbps").arg(_bitrateEncoderKbps);
+    }
+    const QVariantMap state{
+        {QStringLiteral("preferences"), preferences},
+        {QStringLiteral("settingsWritable"), _preferences != nil && !_reconfigurationRequested},
+        {QStringLiteral("inputWritable"), _preferences != nil && !_sessionSafetyEnding},
+        {QStringLiteral("bitrateWritable"), !bitrateBusy && !_reconfigurationRequested &&
+            (liveBitrate || (_preferences && _bitrateMode != BitrateMode::Unchecked))},
+        {QStringLiteral("bitrateMaximum"), canReconfigure || !_bitrateMaximumKbps
+            ? AuroraBitrate::MaxKbps : _bitrateMaximumKbps},
+        {QStringLiteral("canReconfigure"), canReconfigure},
+        {QStringLiteral("liveVideoBitrateLimit"), liveBitrate ? _bitrateMaximumKbps : 0},
+        {QStringLiteral("videoSettingsMessage"), feedback},
+        {QStringLiteral("sessionSafety"), _sessionSafety},
+        {QStringLiteral("canRefreshSafety"), !_sessionSafetyReading && !_sessionSafetyEnding},
+        {QStringLiteral("audioGain"), gain},
+        {QStringLiteral("privacyScreen"), privacyAvailable ? QVariant(privacyScreen) : QVariant()},
+        {QStringLiteral("privacyScreenMessage"), privacyMessage},
+        {QStringLiteral("privacyAppearanceAvailable"), privacyAvailable && !privacy->busy},
+    };
+    _qtControls->rootObject()->setProperty("controlState", state);
+}
+
+- (void)resizeQtControlCenter
+{
+    if (!_qtControls || !_qtControls->rootObject() || !_controlCenter || _appearanceEditor) return;
+    auto* menu = _qtControls->rootObject();
+    const NSSize size = NSMakeSize(menu->width(), menu->height());
+    if (size.width <= 0 || size.height <= 0) return;
+    auto* view = reinterpret_cast<NSView*>(_qtControls->winId());
+    if (!view || view.superview != _controlCenter.contentView) return;
+    const QSize viewSize(qRound(size.width), qRound(size.height));
+    if (_qtControls->size() != viewSize) _qtControls->resize(viewSize);
+    if (!NSEqualSizes(_controlCenter.contentView.bounds.size, size))
+        [_controlCenter setContentSize:size];
+    view.frame = _controlCenter.contentView.bounds;
+    if (_controlCenter.visible) [self positionControlCenter];
+}
+
+- (BOOL)renderQtControlCenter
+{
+    if ([self fullscreenTransitioning] || !auroraMacSessionChromeEnabled()) return NO;
     if (!_qtControls) {
         _qtControls = new AuroraMacControlsView(auroraMacSessionQml(QStringLiteral("MacStreamControls.qml")));
         if (_qtControls->status() != QQuickView::Ready) {
@@ -1728,10 +1819,20 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             qWarning("Aurora Qt controls could not be loaded. Using the native menu.");
             return NO;
         }
-        _qtControls->onOpenPage = [self](int page) { [self showControlPage:page]; };
+        _qtControls->onOpenPage = [self](int page) { [self activateControlPage:page]; };
+        _qtControls->onClose = [self] { [self closeControlsAndRestoreFocus]; };
+        _qtControls->onResize = [self] { [self resizeQtControlCenter]; };
         _qtControls->onToggleFullscreen = [self] { [self dispatchControlAction:AuroraToolbarAction::ToggleFullscreen]; };
         _qtControls->onDisconnect = [self] { [self dispatchControlAction:AuroraToolbarAction::Disconnect]; };
         _qtControls->onShowConnectionDetails = [self] { [self showFullscreenDetails:_controlAnchor]; };
+        _qtControls->onSetting = [self](const QString& key, const QString& value) { [self requestControlSetting:key value:value]; };
+        _qtControls->onBitrate = [self](int value) { [self requestControlBitrate:value]; };
+        _qtControls->onAudioGain = [self](int value) { [self requestControlGain:value]; };
+        _qtControls->onSafety = [self](const QString& key, bool enabled) { [self requestSessionSafety:key enabled:enabled]; };
+        _qtControls->onSafetyRefresh = [self] { [self runSessionSafetyAction:QStringLiteral("status")]; };
+        _qtControls->onPrivacy = [self](const QString& mode) { [self requestControlPrivacy:mode]; };
+        _qtControls->onPrivacyAppearance = [self] { [self openPrivacyAppearance:nil]; };
+        _qtControls->onReleaseMouse = [self] { [self dispatchControlAction:AuroraToolbarAction::ReleaseMouse]; };
     }
 
     auto* root = _controlCenter.contentView;
@@ -1740,16 +1841,16 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     auto* menu = _qtControls->rootObject();
     menu->setProperty("fullScreen", _showFloatingControls == YES);
     menu->setProperty("heightLimit", qRound(std::max(CGFloat(124), available)));
+    [self publishControlCenterState];
+    _qtControls->showPage(_controlPage);
     QMetaObject::invokeMethod(menu, "layoutNativeHome");
     const NSSize size = NSMakeSize(menu->width(), menu->height());
     if (size.width <= 0 || size.height <= 0) return NO;
 
-    _qtControls->resize(qRound(size.width), qRound(size.height));
     auto* view = reinterpret_cast<NSView*>(_qtControls->winId());
     if (!view) return NO;
-    [_controlCenter setContentSize:size];
-    view.frame = root.bounds;
     [root addSubview:view];
+    [self resizeQtControlCenter];
     _qtControls->show();
     _controlCenter.initialFirstResponder = view;
     qtControlsVisible = true;
@@ -1794,7 +1895,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _qtControls->hide();
     }
     root.subviews = @[];
-    if ([self renderQtControlHome]) return;
+    if ([self renderQtControlCenter]) return;
     auto* body = [[[AuroraControlPageView alloc] initWithFrame:NSMakeRect(0, 0, 274, 0)] autorelease];
     CGFloat y = 0;
     auto row = [&](NSString* title, NSString* symbol, SEL action, NSInteger tag, BOOL next = NO) {
@@ -2075,6 +2176,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     _controlPage = page;
     [self renderControlCenter];
+    [self activateControlPage:page];
+}
+
+- (void)activateControlPage:(NSInteger)page
+{
+    _controlPage = page;
     if (_controlPage == 1 && (_bitrateMode == BitrateMode::Unchecked || _bitrateMode == BitrateMode::Retry)) {
         [self requestBitrate:AuroraBitrate::Request{}];
     }
@@ -2187,6 +2294,19 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self closeControlCenter];
 }
 
+- (void)closeControlsAndRestoreFocus
+{
+    auto* anchor = _controlAnchor;
+    [self closeControlCenter];
+    [_window makeKeyWindow];
+    if ([anchor.window makeFirstResponder:anchor]) {
+        if (_qtTitle && anchor == _qtTitleHost.quickView)
+            _qtTitle->focusControls();
+        else
+            [(AuroraToolbarButton*)anchor showKeyboardFocus:YES];
+    }
+}
+
 - (void)showControls:(AuroraToolbarButton*)sender
 {
     [self openControlsFrom:sender keyboard:isKeyboardInput(NSApp.currentEvent)];
@@ -2251,16 +2371,13 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             return event;
         }
         if (event.keyCode != 53 || event.window != controller->_controlCenter) return event;
+        if (qtControlsVisible && controller->_qtControls) {
+            controller->_controlCenter.keyboardNavigation = YES;
+            if (!controller->_qtControls->goBack()) [controller closeControlsAndRestoreFocus];
+            return nil;
+        }
         if (controller->_controlPage == 0) {
-            auto* anchorButton = controller->_controlAnchor;
-            [controller closeControlCenter];
-            [controller->_window makeKeyWindow];
-            if ([anchorButton.window makeFirstResponder:anchorButton]) {
-                if (controller->_qtTitle && anchorButton == controller->_qtTitleHost.quickView)
-                    controller->_qtTitle->focusControls();
-                else
-                    [(AuroraToolbarButton*)anchorButton showKeyboardFocus:YES];
-            }
+            [controller closeControlsAndRestoreFocus];
         } else {
             controller->_controlCenter.keyboardNavigation = YES;
             controller->_controlPage = 0;
@@ -2491,6 +2608,21 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _preferences[key] = value;
     std::fprintf(stdout, "aurora-stream-setting/1\t%s\t%s\n", key.UTF8String, value.UTF8String);
     std::fflush(stdout);
+    [self publishControlCenterState];
+}
+
+- (void)requestControlSetting:(const QString&)key value:(const QString&)value
+{
+    if (!_preferences || _sessionSafetyEnding || !privacy || !privacy->live) return;
+    if (key == QLatin1String("mouse-buttons-swap") || key == QLatin1String("reverse-scroll-direction")) {
+        if (value == QLatin1String("on") || value == QLatin1String("off")) {
+            sendAction(streamWindowId, key == QLatin1String("mouse-buttons-swap") ? AuroraToolbarAction::SwapMouseButtons :
+                       AuroraToolbarAction::ReverseScrollDirection, value == QLatin1String("on"));
+        }
+    } else if (playbackReconfigurationKey(key.toUtf8()) &&
+               ![_preferences[key.toNSString()] isEqualToString:value.toNSString()]) {
+        [self requestPlaybackReconfiguration:value.toNSString() forKey:key.toNSString()];
+    }
 }
 
 - (void)changeControlChoice:(AuroraToolbarButton*)sender
@@ -2535,25 +2667,32 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
            qEnvironmentVariableIntValue(Aurora::StreamSession::SwitchChannel) == 1;
 }
 
+- (void)setControlReconfigurationMessage:(NSString*)message
+{
+    _reconfigurationMessage = QString::fromNSString(message);
+    _reconfigurationFeedback.stringValue = message;
+    [self publishControlCenterState];
+}
+
 - (void)requestPlaybackReconfiguration:(NSString*)value forKey:(NSString*)key
 {
     if (!key || !value) return;
     if (_reconfigurationRequested) {
-        _reconfigurationFeedback.stringValue = @"正在应用设置…";
+        [self setControlReconfigurationMessage:@"正在应用设置…"];
         return;
     }
     if (![self canRequestPlaybackReconfiguration]) {
-        _reconfigurationFeedback.stringValue = @"当前无法安全重连，设置未更改";
+        [self setControlReconfigurationMessage:@"当前无法安全重连，设置未更改"];
         return;
     }
     if ([self captureGainPending]) {
-        _reconfigurationFeedback.stringValue = @"请等待当前会话操作完成";
+        [self setControlReconfigurationMessage:@"请等待当前会话操作完成"];
         return;
     }
     if (!privacy->canKeepApplication()) {
         const auto state = privacy->state;
-        _reconfigurationFeedback.stringValue = state == AuroraPrivacyState::Off || state == AuroraPrivacyState::Unsupported
-            ? @"请等待当前会话操作完成" : @"请关闭隐私保护并确认状态";
+        [self setControlReconfigurationMessage:state == AuroraPrivacyState::Off || state == AuroraPrivacyState::Unsupported
+            ? @"请等待当前会话操作完成" : @"请关闭隐私保护并确认状态"];
         return;
     }
     const auto line = playbackReconfigurationRecord(QString::fromNSString(key).toUtf8(), QString::fromNSString(value).toUtf8());
@@ -2561,14 +2700,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         const auto size = static_cast<size_t>(line.size());
         _reconfigurationRequested = std::fwrite(line.constData(), 1, size, stdout) == size && std::fflush(stdout) == 0;
     }
-    _reconfigurationFeedback.stringValue = _reconfigurationRequested ? @"正在应用设置…" : @"请求发送失败，设置未更改";
+    [self setControlReconfigurationMessage:_reconfigurationRequested ? @"正在应用设置…" : @"请求发送失败，设置未更改"];
 }
 
 - (void)playbackReconfigurationDenied
 {
     if (!std::exchange(_reconfigurationRequested, false)) return;
-    _reconfigurationFeedback.stringValue = [self captureGainPending]
-        ? @"请等待当前会话操作完成" : @"当前无法安全重连，设置未更改";
+    [self setControlReconfigurationMessage:[self captureGainPending]
+        ? @"请等待当前会话操作完成" : @"当前无法安全重连，设置未更改"];
 }
 
 - (void)confirmInputSetting:(AuroraToolbarAction)action enabled:(BOOL)enabled
@@ -2595,13 +2734,21 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!_controlCenter.visible || _controlPage != 2 || sender != _captureGainSlider ||
         !sender.enabled || !_captureGain.confirmed ||
         _sessionSafetyEnding || !privacy || !privacy->live) return;
-    _captureGain.select(std::clamp(static_cast<int>(std::lround(sender.doubleValue)), 0, 100));
-    _captureGainPreferencePending = false;
-    [self flushCaptureGain];
+    [self requestControlGain:std::clamp(static_cast<int>(std::lround(sender.doubleValue)), 0, 100)];
     // A separate Safety reply can change the legacy mute row while the slider is tracking.
     if (!sender.trackingGain && _controlCenter.visible && _controlPage == 2 &&
         _audioShowsNextConnectionMute != [self offersNextConnectionMute])
         [self renderControlCenter];
+}
+
+- (void)requestControlGain:(int)value
+{
+    if (value < 0 || value > 100 || !_captureGain.confirmed || _sessionSafetyEnding || !privacy || !privacy->live)
+        return;
+    _captureGain.select(value);
+    _captureGainPreferencePending = false;
+    [self publishControlCenterState];
+    [self flushCaptureGain];
 }
 
 - (void)flushCaptureGain
@@ -2613,6 +2760,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)updateCaptureGainConfirmation
 {
+    [self publishControlCenterState];
     if (!_captureGainLabel || !_captureGain.confirmed) return;
     const auto applied = *_captureGain.confirmed;
     _captureGainLabel.stringValue = _captureGain.unconfirmed
@@ -2655,7 +2803,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 if (saved >= 0 && saved <= 100 && saved != *gain)
                     toolbar->_captureGain.select(saved);
             }
-            if (reading && gain && toolbar->_controlCenter.visible && toolbar->_controlPage == 2)
+            if (reading && gain && toolbar->_controlCenter.visible && toolbar->_controlPage == 2 && !qtControlsVisible)
                 [toolbar renderControlCenter];
             else
                 [toolbar updateCaptureGainConfirmation];
@@ -2670,13 +2818,20 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (sender != _bitrateSlider || !sender.enabled || !privacy || !privacy->live || privacy->bitrateBusy) return;
 
     const int kbps = static_cast<int>(std::lround(sender.doubleValue * 2)) * 500;
+    [self requestControlBitrate:sender.doubleValue >= sender.maxValue && ![self canRequestPlaybackReconfiguration] &&
+        _bitrateMode == BitrateMode::Live ? _bitrateMaximumKbps : kbps];
+}
+
+- (void)requestControlBitrate:(int)kbps
+{
+    if (kbps < AuroraBitrate::MinRequestedKbps || kbps > AuroraBitrate::MaxKbps ||
+        !privacy || !privacy->live || privacy->bitrateBusy || _reconfigurationRequested) return;
     if (_bitrateMode == BitrateMode::Live) {
         if (kbps > _bitrateMaximumKbps && [self canRequestPlaybackReconfiguration]) {
             [self requestBitrateReconfiguration:kbps];
             return;
         }
-        const int requested = sender.doubleValue >= sender.maxValue ?
-            _bitrateMaximumKbps : std::min(kbps, _bitrateMaximumKbps);
+        const int requested = std::min(kbps, _bitrateMaximumKbps);
         if (requested != _bitrateRequestedKbps) {
             [self requestBitrate:AuroraBitrate::Request{_bitrateSession, QByteArray::number(requested), _bitrateRevision}];
         } else {
@@ -2696,6 +2851,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)updateBitrateControls
 {
+    [self publishControlCenterState];
     if (!_bitrateSlider) return;
 
     const int requested = _bitrateRequestedKbps ? _bitrateRequestedKbps : [_preferences[@"bitrate"] intValue];
@@ -3149,6 +3305,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     using AuroraMacSessionSafety::Options;
     if (_qtTitle) _qtTitle->setSessionSafety(_sessionSafety);
+    [self publishControlCenterState];
+    if (qtControlsVisible) return;
     if (_controlCenter.visible && _controlPage == 2 && !_captureGainSlider.trackingGain &&
         _audioShowsNextConnectionMute != [self offersNextConnectionMute])
         [self renderControlCenter];
@@ -3351,7 +3509,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)updatePrivacyMenu
 {
-    if (_controlCenter.visible && _controlPage == 4) [self renderControlCenter];
+    [self publishControlCenterState];
+    if (_controlCenter.visible && _controlPage == 4 && !qtControlsVisible) [self renderControlCenter];
 }
 
 - (void)requestPrivacy:(AuroraPrivacyOperation)operation
@@ -3426,11 +3585,21 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         selected >= static_cast<NSInteger>(PrivacyChoices.size())) return;
 
     const auto& choice = PrivacyChoices[selected];
-    _privacyPreferencePending = false;
-    if (choice.state != privacy->state) {
-        [self requestPrivacy:choice.operation];
-    } else {
-        [self saveControlValue:choice.preference forKey:@"privacy-mode"];
+    [self requestControlPrivacy:QString::fromNSString(choice.preference)];
+}
+
+- (void)requestControlPrivacy:(const QString&)mode
+{
+    if (!privacy || !privacy->live || privacy->busy || privacy->displayBusy || privacy->state == AuroraPrivacyState::Unsupported)
+        return;
+    for (const auto& choice : PrivacyChoices) {
+        if (mode != QString::fromNSString(choice.preference)) continue;
+        _privacyPreferencePending = false;
+        if (choice.state != privacy->state)
+            [self requestPrivacy:choice.operation];
+        else
+            [self saveControlValue:choice.preference forKey:@"privacy-mode"];
+        return;
     }
 }
 
