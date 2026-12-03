@@ -2216,8 +2216,7 @@ void Session::execInternal()
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
     using namespace Aurora::StreamSession;
     pollfd routeSwitchInput{qEnvironmentVariableIntValue(SwitchChannel) == 1 ? STDIN_FILENO : -1, POLLIN, 0};
-    constexpr char reconfigureDenied[] = "aurora-route-switch/1,deny\n";
-    static_assert(sizeof(reconfigureDenied) == sizeof(SwitchRequest));
+    static_assert(sizeof(ReconfigureDenied) == sizeof(SwitchRequest));
     char routeSwitchFrame[sizeof(SwitchRequest) - 1];
     size_t routeSwitchBytes = 0;
     const auto denyRouteSwitch = [this] {
@@ -2260,7 +2259,7 @@ void Session::execInternal()
                         request.user.code = static_cast<Sint32>(AuroraToolbarAction::RouteSwitch);
                         if (SDL_PushEvent(&request) != 1)
                             denyRouteSwitch();
-                    } else if (std::memcmp(routeSwitchFrame, reconfigureDenied, sizeof(routeSwitchFrame)) == 0) {
+                    } else if (std::memcmp(routeSwitchFrame, ReconfigureDenied, sizeof(routeSwitchFrame)) == 0) {
                         // A parent-side rejection leaves the existing playback and pipe running.
                         notifyAuroraPlaybackReconfigurationDenied(m_Window);
                     } else {

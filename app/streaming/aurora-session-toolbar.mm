@@ -3,6 +3,7 @@
 #include "aurora-connection-details.h"
 #include <vector>
 #include "aurora-session-privacy.h"
+#include "../AuroraStreamSessionProtocol.h"
 #include "../backend/aurora-bitrate.h"
 #include "../qt-session/AuroraMacControlsView.h"
 #include "../qt-session/AuroraMacPrivacyAppearanceView.h"
@@ -55,7 +56,7 @@ namespace {
     QByteArray playbackReconfigurationRecord(const QByteArray& key, const QByteArray& value)
     {
         constexpr int recordLimit = 128;
-        const auto prefix = QByteArrayLiteral("aurora-stream-reconfigure/1\t");
+        const QByteArray prefix(Aurora::StreamSession::Reconfigure);
         if (!playbackReconfigurationKey(key) || value.isEmpty() ||
             value.size() > recordLimit - prefix.size() - key.size() - 2 ||
             !std::all_of(value.cbegin(), value.cend(), [](char c) { return c >= '!' && c <= '~'; })) {
@@ -2489,7 +2490,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     // SwitchChannel is also the parent's ability to stop this worker for a safe resume.
     return privacy && privacy->live && !privacy->target.program.isEmpty() && !_sessionSafetyEnding &&
-           qEnvironmentVariableIntValue("AURORA_STREAM_ROUTE_SWITCH") == 1;
+           qEnvironmentVariableIntValue(Aurora::StreamSession::SwitchChannel) == 1;
 }
 
 - (void)requestPlaybackReconfiguration:(NSString*)value forKey:(NSString*)key
