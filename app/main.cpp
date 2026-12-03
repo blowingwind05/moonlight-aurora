@@ -399,7 +399,7 @@ static int runAuroraPairedCommand(int argc, char** argv)
     }
     if (safety && argc != 6) {
         fputs("Usage: AuroraStream --aurora-runtime session-safety <host:port> <host-uuid> <session-id> "
-              "<status|mute-on|mute-off|restore-on|restore-off|lock-on|lock-off|finish>\n", stderr);
+              "<status|mute-on|mute-off|restore-on|restore-off|lock-on|lock-off|finish|gain-status|gain-0..100>\n", stderr);
         return 2;
     }
     if ((displays && argc != 5 && argc != 6) || (!bitrate && !appearance && !displays && !safety && argc != 5)) {
