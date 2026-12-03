@@ -41,7 +41,6 @@ namespace {
     NSString* const ControlCenterSymbol = @"AuroraSessionControlCenter";
     NSString* const ContextItem = @"AuroraSessionContext";
     NSString* const ActionsItem = @"AuroraSessionActions";
-    NSString* const QtTitleItem = @"AuroraQtSessionTitle";
     bool qtTitleVisible = false;
     bool qtAppearanceVisible = false;
 
@@ -227,6 +226,34 @@ namespace {
     }
 }
 
+static NSTitlebarAccessoryViewController* reserveAuroraStreamTitleBar(NSWindow* window)
+{
+    [window.contentView.superview layoutSubtreeIfNeeded];
+    NSButton* close = [window standardWindowButton:NSWindowCloseButton];
+    const CGFloat available = NSHeight(close.superview.bounds);
+    if (available <= 0 || available >= GroupHeight) return nil;
+    auto* spacer = [[[NSTitlebarAccessoryViewController alloc] init] autorelease];
+    spacer.layoutAttribute = NSLayoutAttributeBottom;
+    spacer.automaticallyAdjustsSize = NO;
+    spacer.view = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, GroupHeight - available)] autorelease];
+    [window addTitlebarAccessoryViewController:spacer];
+    return spacer;
+}
+
+static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight)
+{
+    const CGFloat centerY = NSHeight(window.frame) - titleBarHeight / 2.0;
+    for (auto type : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+        NSButton* button = [window standardWindowButton:type];
+        if (!button.superview) continue;
+        const NSRect frame = button.frame;
+        const auto center = [button.superview convertPoint:NSMakePoint(0, centerY) fromView:nil];
+        if (std::abs(NSMidY(frame) - center.y) > 0.25) {
+            [button setFrameOrigin:NSMakePoint(NSMinX(frame), center.y - NSHeight(frame) / 2)];
+        }
+    }
+}
+
 @interface AuroraToolbarGroup : NSView {
     NSLayoutConstraint* _width;
 }
@@ -256,9 +283,9 @@ namespace {
 - (BOOL)mouseDownCanMoveWindow { return YES; }
 @end
 
-// A native toolbar item hosts only the Qt title content. Its blank space is
-// still part of AppKit's drag surface, and the SDL content view stays separate.
-@interface AuroraQtTitleHost : AuroraToolbarGroup
+// Put the continuous band beside the native controls. A toolbar item would
+// put the entire Qt view inside AppKit's glass platter.
+@interface AuroraQtTitleHost : NSView
 @property(nonatomic, assign) AuroraMacTitleBarView* quick;
 @property(nonatomic, assign) NSView* quickView;
 @end
@@ -278,18 +305,10 @@ namespace {
     const CGFloat y = self.quickView.isFlipped ? local.y : NSHeight(self.quickView.bounds) - local.y;
     return self.quick->hasButtonAt(QPointF(local.x, y)) ? hit : self;
 }
-@end
 
-@interface AuroraQtDisplayTabFooter : NSView
-@end
-
-@implementation AuroraQtDisplayTabFooter
-- (NSView*)hitTest:(NSPoint)point { return nil; }
-
-- (void)drawRect:(NSRect)dirtyRect
+- (void)mouseDown:(NSEvent*)event
 {
-    [rgb(0xffffff) setFill];
-    NSRectFill(dirtyRect);
+    [self.window performWindowDragWithEvent:event];
 }
 @end
 
@@ -848,7 +867,7 @@ namespace {
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
-    AuroraQtDisplayTabFooter* _qtDisplayTabFooter;
+    NSTitlebarAccessoryViewController* _qtTitleSpacer;
     QVariantMap _displayState;
     AuroraDisplayControls::DisplaySwitch _displaySwitch;
     QElapsedTimer _lastDisplayProbe;
@@ -926,10 +945,11 @@ namespace {
 - (void)selectDisplayFromMenu:(NSMenuItem*)sender;
 - (void)removeDisplayFromMenu:(NSMenuItem*)sender;
 - (void)createDisplayFromMenu:(NSMenuItem*)sender;
-- (NSWindowToolbarStyle)sessionToolbarStyle;
+- (void)reserveQtTitleBar;
+- (void)positionQtTitleBar;
 - (void)checkQtTitleBar;
 - (void)hideQtTitleBar;
-- (void)destroyQtTitleBar;
+- (void)destroyQtTitleBarRemovingSpacer:(BOOL)removeSpacer;
 - (void)openControlsFrom:(NSView*)source keyboard:(BOOL)keyboard;
 - (void)showDetailsFrom:(NSView*)source bounds:(NSRect)bounds;
 - (BOOL)routeLocalKey:(const SDL_KeyboardEvent&)key captureActive:(BOOL)captureActive;
@@ -1062,7 +1082,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
 
     _qtTitle = title.release();
-    _qtTitleHost = [[AuroraQtTitleHost alloc] init];
+    _qtTitleHost = [[AuroraQtTitleHost alloc] initWithFrame:NSMakeRect(0, 0, 0, GroupHeight)];
+    _qtTitleHost.identifier = @"AuroraStreamTitleBand";
     _qtTitleHost.quick = _qtTitle;
     _qtTitleHost.quickView = view;
     view.frame = _qtTitleHost.bounds;
@@ -1097,26 +1118,32 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }, Qt::QueuedConnection);
 }
 
-- (NSWindowToolbarStyle)sessionToolbarStyle
+- (void)reserveQtTitleBar
 {
-    return _qtTitle ? NSWindowToolbarStyleUnified : NSWindowToolbarStyleUnifiedCompact;
+    if (!_qtTitle || _qtTitleSpacer) return;
+    _qtTitleSpacer = [reserveAuroraStreamTitleBar(_window) retain];
 }
 
 - (void)hideQtTitleBar
 {
-    _qtDisplayTabFooter.hidden = YES;
     if (!_qtTitle) return;
     qtTitleVisible = false;
     _qtTitleProbe.invalidate();
     [self restoreVideoFocus];
     _qtTitle->hide();
+    _qtTitleHost.hidden = YES;
 }
 
-- (void)destroyQtTitleBar
+- (void)destroyQtTitleBarRemovingSpacer:(BOOL)removeSpacer
 {
-    [_qtDisplayTabFooter removeFromSuperviewWithoutNeedingDisplay];
-    [_qtDisplayTabFooter release];
-    _qtDisplayTabFooter = nil;
+    if (_qtTitleSpacer) {
+        if (removeSpacer && (_window.styleMask & NSWindowStyleMaskTitled)) {
+            const NSUInteger index = [_window.titlebarAccessoryViewControllers indexOfObjectIdenticalTo:_qtTitleSpacer];
+            if (index != NSNotFound) [_window removeTitlebarAccessoryViewControllerAtIndex:index];
+        }
+        [_qtTitleSpacer release];
+        _qtTitleSpacer = nil;
+    }
     if (!_qtTitle) return;
     qtTitleVisible = false;
     _qtTitleHost.quick = nullptr;
@@ -1124,6 +1151,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _qtTitleHost.quickView = nil;
     delete _qtTitle;
     _qtTitle = nullptr;
+    [_qtTitleHost removeFromSuperviewWithoutNeedingDisplay];
     [_qtTitleHost release];
     _qtTitleHost = nil;
 }
@@ -1142,12 +1170,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         const NSRect extent = [view convertRect:view.bounds toView:nil];
         NSView* video = _window.contentView;
         const NSRect videoRect = [video convertRect:video.bounds toView:nil];
-        NSButton* zoom = [_window standardWindowButton:NSWindowZoomButton];
-        const CGFloat leftBound = NSMaxX([zoom convertRect:zoom.bounds toView:nil]);
+        const auto bandHeight = NSHeight(_window.frame) - NSMaxY(videoRect);
         const BOOL correctPlacement = view.window == _window && !view.hiddenOrHasHiddenAncestor &&
-            NSWidth(extent) >= 240 && NSHeight(extent) >= GroupHeight &&
-            NSMinX(extent) >= leftBound && NSMinY(extent) >= NSMaxY(videoRect) - 1 &&
-            NSMaxX(extent) <= NSWidth(_window.frame) + 1;
+            std::abs(NSWidth(extent) - NSWidth(videoRect)) < 1 &&
+            std::abs(NSHeight(extent) - bandHeight) < 1 &&
+            std::abs(NSMinX(extent) - NSMinX(videoRect)) < 1 &&
+            std::abs(NSMinY(extent) - NSMaxY(videoRect)) < 1;
         if (correctPlacement && _qtTitleHasFrame) {
             _qtTitleProbe.restart();
             return;
@@ -1160,7 +1188,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self closeControlCenter];
     [self closeConnectionDetails];
     [self hideQtTitleBar];
-    [self destroyQtTitleBar];
+    [self destroyQtTitleBarRemovingSpacer:YES];
     installSessionToolbar(_window, self);
 }
 
@@ -1210,14 +1238,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)resizeItems
 {
     if (_qtTitle) {
-        // Reserve AppKit's leading window controls and item margins. The actual
-        // slot is measured again after it has been laid out by NSToolbar.
-        NSButton* zoom = [_window standardWindowButton:NSWindowZoomButton];
-        const CGFloat trafficRight = NSMaxX([zoom convertRect:zoom.bounds toView:nil]);
-        const CGFloat width = std::max<CGFloat>(240, std::floor(NSWidth(_window.frame) - trafficRight - 32));
-        _qtTitle->rootObject()->setProperty("layoutWidth", qRound(NSWidth(_window.frame)));
-        [_qtTitleHost resizeToWidth:width];
-        _qtTitle->resize(qRound(width), GroupHeight);
+        [self positionQtTitleBar];
         return;
     }
     NSButton* zoom = [_window standardWindowButton:NSWindowZoomButton];
@@ -1267,47 +1288,44 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                               BrandSize, BrandSize);
 }
 
-- (void)positionQtDisplayTabFooter
+- (void)positionQtTitleBar
 {
-    NSView* view = _qtTitleHost.quickView;
-    NSView* frameView = _window.contentView;
-    if (!view || !frameView || view.window != _window || view.hiddenOrHasHiddenAncestor ||
-        !_window.toolbar.visible || [self fullscreenTransitioning] || _nativeFullscreen ||
-        (_window.styleMask & NSWindowStyleMaskFullScreen)) {
-        _qtDisplayTabFooter.hidden = YES;
-        return;
+    if (!_window.toolbar.visible || [self fullscreenTransitioning] || _nativeFullscreen ||
+        (_window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    NSView* video = _window.contentView;
+    NSButton* close = [_window standardWindowButton:NSWindowCloseButton];
+    NSButton* zoom = [_window standardWindowButton:NSWindowZoomButton];
+    if (!video || !close.superview || !zoom) return;
+    const NSRect videoRect = [video convertRect:video.bounds toView:nil];
+    NSView* controls = close;
+    NSView* container = close.superview;
+    while (container.superview && NSWidth(container.bounds) < NSWidth(videoRect) - 1) {
+        controls = container;
+        container = container.superview;
     }
-
-    const auto tab = _qtTitle->activeDisplayTabRect();
-    const NSRect tabInWindow = [view convertRect:cocoaAnchor(view, tab) toView:nil];
-    const CGFloat bottom = NSMaxY(_window.contentLayoutRect);
-    const CGFloat gap = NSMinY(tabInWindow) - bottom;
-    if (tab.isEmpty() || gap <= 0 || gap >= GroupHeight) {
-        _qtDisplayTabFooter.hidden = YES;
-        return;
+    // Keep the native buttons above the rendered band and the video exactly below it.
+    if (_qtTitleHost.superview != container) {
+        [_qtTitleHost removeFromSuperviewWithoutNeedingDisplay];
+        [container addSubview:_qtTitleHost positioned:NSWindowBelow relativeTo:controls];
     }
-
-    // Fill only the AppKit toolbar's padding below the Qt tab; leave video and hit targets in place.
-    while (frameView.superview) frameView = frameView.superview;
-    const NSRect foot = [frameView convertRect:NSMakeRect(NSMinX(tabInWindow), bottom, NSWidth(tabInWindow), gap)
-                                       fromView:nil];
-    if (!_qtDisplayTabFooter) {
-        _qtDisplayTabFooter = [[AuroraQtDisplayTabFooter alloc] initWithFrame:foot];
-        _qtDisplayTabFooter.identifier = @"AuroraQtDisplayTabFooter";
-    }
-    if (_qtDisplayTabFooter.superview != frameView) {
-        [_qtDisplayTabFooter removeFromSuperviewWithoutNeedingDisplay];
-        [frameView addSubview:_qtDisplayTabFooter positioned:NSWindowAbove relativeTo:nil];
-    }
-    if (!NSEqualRects(_qtDisplayTabFooter.frame, foot)) _qtDisplayTabFooter.frame = foot;
-    if (_qtDisplayTabFooter.hidden) _qtDisplayTabFooter.hidden = NO;
+    const int height = qRound(NSHeight(_window.frame) - NSMaxY(videoRect));
+    if (height <= 0) return;
+    centerAuroraStreamWindowButtons(_window, height);
+    const NSRect band = NSMakeRect(NSMinX(videoRect), NSMaxY(videoRect), NSWidth(videoRect), height);
+    const auto position = [container convertRect:band fromView:nil];
+    if (!NSEqualRects(_qtTitleHost.frame, position)) _qtTitleHost.frame = position;
+    const int inset = std::max(78, static_cast<int>(std::ceil(NSMaxX([zoom convertRect:zoom.bounds toView:nil]) - NSMinX(band))) + 10);
+    _qtTitle->rootObject()->setProperty("leadingWindowInset", inset);
+    _qtTitle->rootObject()->setProperty("layoutWidth", qRound(NSWidth(band)));
+    const QSize size(qRound(NSWidth(band)), height);
+    if (_qtTitle->size() != size) _qtTitle->resize(size);
 }
 
 - (void)positionDisplayTab:(NSNotification*)notification
 {
     if (_qtTitle) {
         _display.hidden = YES;
-        [self positionQtDisplayTabFooter];
+        [self positionQtTitleBar];
         return;
     }
     if ([self fullscreenTransitioning] || _nativeFullscreen ||
@@ -1370,6 +1388,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (![self fullscreenTransitioning] && !_nativeFullscreen && !(_window.styleMask & NSWindowStyleMaskFullScreen)) {
         if (!_window.toolbar.visible) _window.toolbar.visible = YES;
         [self resizeItems];
+        _qtTitleHost.hidden = NO;
         if (_qtTitle && !_qtTitle->isVisible()) {
             _qtTitleHasFrame = NO;
             _qtTitle->show();
@@ -1502,9 +1521,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!NSEqualSizes(_window.contentAspectRatio, aspect)) _window.contentAspectRatio = aspect;
     if (_nativeFullscreen) {
         [self hideQtTitleBar];
+        _qtTitleSpacer.hidden = YES;
         if (_window.toolbar.visible) _window.toolbar.visible = NO;
         [self showFullscreenControls:YES];
     } else {
+        _qtTitleSpacer.hidden = NO;
         [self showFullscreenControls:NO];
         [self showIfWindowed];
     }
@@ -1512,7 +1533,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (NSArray<NSToolbarItemIdentifier>*)toolbarAllowedItemIdentifiers:(NSToolbar*)toolbar
 {
-    return _qtTitle ? @[QtTitleItem] : @[ContextItem, NSToolbarFlexibleSpaceItemIdentifier, ActionsItem];
+    return _qtTitle ? @[] : @[ContextItem, NSToolbarFlexibleSpaceItemIdentifier, ActionsItem];
 }
 
 - (NSArray<NSToolbarItemIdentifier>*)toolbarDefaultItemIdentifiers:(NSToolbar*)toolbar
@@ -1523,14 +1544,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (NSToolbarItem*)toolbar:(NSToolbar*)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)identifier
           willBeInsertedIntoToolbar:(BOOL)willInsert
 {
-    if (_qtTitle && [identifier isEqualToString:QtTitleItem]) {
-        auto* item = [[[NSToolbarItem alloc] initWithItemIdentifier:identifier] autorelease];
-        item.label = @"串流";
-        item.view = _qtTitleHost;
-        item.autovalidates = NO;
-        item.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
-        return item;
-    }
     const BOOL isContext = [identifier isEqualToString:ContextItem];
     if (!isContext && ![identifier isEqualToString:ActionsItem]) return nil;
     NSToolbarItem* item = [[[NSToolbarItem alloc] initWithItemIdentifier:identifier] autorelease];
@@ -2881,7 +2894,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self closeControlCenter];
-    [self destroyQtTitleBar];
+    [self destroyQtTitleBarRemovingSpacer:NO];
     if (_qtControls) {
         auto* view = reinterpret_cast<NSView*>(_qtControls->winId());
         [view removeFromSuperview];
@@ -2912,7 +2925,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     native.titlebarAppearsTransparent = YES;
 
     [controller prepareQtTitleBar];
-    native.toolbarStyle = [controller sessionToolbarStyle];
+    native.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
     [controller resizeItems];
     auto* toolbar = [[NSToolbar alloc] initWithIdentifier:@"AuroraStreamUnifiedToolbar"];
     toolbar.displayMode = NSToolbarDisplayModeIconOnly;
@@ -2921,6 +2934,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     toolbar.delegate = controller;
     native.toolbar = toolbar;
     [toolbar release];
+    [controller reserveQtTitleBar];
 
     if (!NSEqualSizes(native.contentView.bounds.size, contentSize)) {
         [native setContentSize:contentSize];
