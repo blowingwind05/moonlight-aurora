@@ -606,10 +606,12 @@ QByteArray NvHTTP::sendAuroraPrivacyAppearance(const QString& action, const QByt
 
 bool NvHTTP::isValidAuroraSafetyRequest(const QString& sessionId, const QString& action)
 {
+    static const QRegularExpression gainAction(QStringLiteral(R"(\Again-(?:status|100|[1-9][0-9]?|0)\z)"));
     return isAuroraSafetySessionId(sessionId) &&
         (action == "status" || action == "mute-on" || action == "mute-off" ||
          action == "restore-on" || action == "restore-off" ||
-         action == "lock-on" || action == "lock-off" || action == "finish");
+         action == "lock-on" || action == "lock-off" || action == "finish" ||
+         gainAction.match(action).hasMatch());
 }
 
 QByteArray NvHTTP::sendAuroraSessionSafety(const QString& sessionId, const QString& action,
@@ -629,6 +631,7 @@ QByteArray NvHTTP::sendAuroraSessionSafety(const QString& sessionId, const QStri
 
     const auto response = reply->read(AURORA_PAIRED_RESPONSE_LIMIT + 1);
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const bool gainRequest = action.startsWith(QLatin1String("gain-"));
     if (status == 202 && response == "pending") {
         return response;
     }
@@ -636,6 +639,11 @@ QByteArray NvHTTP::sendAuroraSessionSafety(const QString& sessionId, const QStri
         if (response == "unavailable" || response == "rejected" || response == "failed" ||
                 response == "pending" || response == "unsupported") {
             return response;
+        }
+        if (gainRequest) {
+            static const QRegularExpression gainResponse(QStringLiteral(R"(\Again (?:100|[1-9][0-9]?|0)\z)"));
+            if (gainResponse.match(QString::fromLatin1(response)).hasMatch()) return response;
+            throw GfeHttpResponseException(400, "Invalid Aurora capture gain response");
         }
 
         const auto fields = response.split(' ');
