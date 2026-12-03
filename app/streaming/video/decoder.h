@@ -50,6 +50,7 @@ typedef struct _DECODER_PARAMETERS {
 
 #define WINDOW_STATE_CHANGE_SIZE 0x01
 #define WINDOW_STATE_CHANGE_DISPLAY 0x02
+#define WINDOW_STATE_CHANGE_FULLSCREEN 0x04
 
 typedef struct _WINDOW_STATE_CHANGE_INFO {
     SDL_Window* window;
@@ -81,5 +82,6 @@ public:
     virtual bool lastAuroraPresentedFrame(uint32_t&) { return false; }
 #endif
     virtual void setHdrMode(bool enabled) = 0;
+    // Fullscreen is queried before the transition to decide whether the decoder can stay attached.
     virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) = 0;
 };

@@ -815,6 +815,9 @@ public:
         // We can always handle size changes
         unhandledStateFlags &= ~WINDOW_STATE_CHANGE_SIZE;
 
+        // SDL keeps the Metal view attached during a Cocoa fullscreen transition.
+        unhandledStateFlags &= ~WINDOW_STATE_CHANGE_FULLSCREEN;
+
         // We can handle monitor changes
         unhandledStateFlags &= ~WINDOW_STATE_CHANGE_DISPLAY;
 

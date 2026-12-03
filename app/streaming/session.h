@@ -205,6 +205,9 @@ private:
     bool m_AudioDisabled;
     bool m_AudioMuted;
     Uint32 m_FullScreenFlag;
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+    bool m_WaitingForMacFullscreenDecoder = false;
+#endif
     QWindow* m_QtWindow;
     bool m_ThreadedExec;
     bool m_UnexpectedTermination;

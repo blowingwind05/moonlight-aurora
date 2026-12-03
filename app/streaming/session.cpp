@@ -1494,10 +1494,21 @@ void Session::toggleFullscreen()
     // On Apple Silicon Macs, the AVSampleBufferDisplayLayer may cause WindowServer
     // to deadlock when transitioning out of fullscreen. Destroy the decoder before
     // exiting fullscreen as a workaround. See issue #973.
-    SDL_AtomicLock(&m_DecoderLock);
-    delete m_VideoDecoder;
-    m_VideoDecoder = nullptr;
-    SDL_AtomicUnlock(&m_DecoderLock);
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+    WINDOW_STATE_CHANGE_INFO change{};
+    change.window = m_Window;
+    change.stateChangeFlags = WINDOW_STATE_CHANGE_FULLSCREEN;
+    const bool resetDecoder = m_VideoDecoder && !m_VideoDecoder->notifyWindowChanged(&change);
+    if (resetDecoder) m_WaitingForMacFullscreenDecoder = true;
+#else
+    const bool resetDecoder = true;
+#endif
+    if (resetDecoder) {
+        SDL_AtomicLock(&m_DecoderLock);
+        delete m_VideoDecoder;
+        m_VideoDecoder = nullptr;
+        SDL_AtomicUnlock(&m_DecoderLock);
+    }
 #endif
 
     // Actually enter/leave fullscreen
@@ -1506,10 +1517,6 @@ void Session::toggleFullscreen()
     finishAuroraSessionToolbarFullscreenChange(m_Window, accepted);
     if (!accepted) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Could not change macOS fullscreen state: %s", SDL_GetError());
-        // A failed toggle may not send a resize event to rebuild the decoder.
-        SDL_Event reset{};
-        reset.type = SDL_RENDER_DEVICE_RESET;
-        SDL_PushEvent(&reset);
     }
 #else
     SDL_SetWindowFullscreen(m_Window, fullScreen ? m_FullScreenFlag : 0);
@@ -2302,6 +2309,15 @@ void Session::execInternal()
             });
         }
 #endif
+        bool waitForEvent = true;
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+        if (m_WaitingForMacFullscreenDecoder && !auroraSessionToolbarTransitioning(m_Window)) {
+            // Some AppKit transitions complete without a usable SDL size event.
+            event = {};
+            event.type = SDL_RENDER_DEVICE_RESET;
+            waitForEvent = false;
+        }
+#endif
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -2320,9 +2336,9 @@ void Session::execInternal()
         if (m_AuroraDisplayBarrier.pending()) eventTimeout = 16;
 #endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
-        if (qtChromeVisible) eventTimeout = 16;
+        if (qtChromeVisible || m_WaitingForMacFullscreenDecoder) eventTimeout = 16;
 #endif
-        if (!SDL_WaitEventTimeout(&event, eventTimeout)) {
+        if (waitForEvent && !SDL_WaitEventTimeout(&event, eventTimeout)) {
             presence.runCallbacks();
             continue;
         }
@@ -2331,7 +2347,7 @@ void Session::execInternal()
         // SDL_WaitEvent() has an internal SDL_Delay(10) inside which
         // blocks this thread too long for high polling rate mice and high
         // refresh rate displays.
-        if (!SDL_PollEvent(&event)) {
+        if (waitForEvent && !SDL_PollEvent(&event)) {
 #ifndef STEAM_LINK
             SDL_Delay(1);
 #else
@@ -2374,6 +2390,12 @@ void Session::execInternal()
             case static_cast<Sint32>(AuroraToolbarAction::SyncFullscreenChrome):
                 if (event.user.windowID == SDL_GetWindowID(m_Window)) {
                     syncAuroraSessionFullscreenChrome(m_Window);
+                    if (!(SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN) &&
+                        !auroraSessionToolbarTransitioning(m_Window)) {
+                        installAuroraSessionToolbar(m_Window, m_Computer->name,
+                            SDL_AtomicGet(&m_AuroraConnectionPoor) != 0, m_AuroraPrivacy,
+                            m_ActiveVideoWidth, m_ActiveVideoHeight);
+                    }
                 }
                 break;
             case static_cast<Sint32>(AuroraToolbarAction::ReleaseMouse):
@@ -2553,6 +2575,10 @@ void Session::execInternal()
         case SDL_RENDER_DEVICE_RESET:
         case SDL_RENDER_TARGETS_RESET:
 
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+            if (m_WaitingForMacFullscreenDecoder && auroraSessionToolbarTransitioning(m_Window)) break;
+            m_WaitingForMacFullscreenDecoder = false;
+#endif
             if (event.type != SDL_WINDOWEVENT) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                             "Recreating renderer by internal request: %d",

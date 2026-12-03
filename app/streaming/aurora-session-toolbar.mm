@@ -1451,13 +1451,23 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
 }
 
+- (void)updateVideoAspectConstraint:(BOOL)windowed
+{
+    if (windowed && _videoAspect.width > 0 && _videoAspect.height > 0) {
+        if (!NSEqualSizes(_window.contentAspectRatio, _videoAspect))
+            _window.contentAspectRatio = _videoAspect;
+    } else if (!NSEqualSizes(_window.contentAspectRatio, NSZeroSize)) {
+        // Assigning a zero aspect ratio after a real ratio can produce a NaN
+        // window height when AppKit restores the frame on fullscreen exit.
+        _window.contentResizeIncrements = NSMakeSize(1, 1);
+    }
+}
+
 - (void)setVideoWidth:(int)width height:(int)height fullscreen:(BOOL)fullscreen
 {
     _videoAspect = width > 0 && height > 0 ? NSMakeSize(static_cast<CGFloat>(width) / height, 1) : NSZeroSize;
-    const NSSize aspect = fullscreen || _nativeFullscreen ? NSZeroSize : _videoAspect;
     // Constrain the video content, leaving titlebar sizing and drag behavior to AppKit.
-    if (![self fullscreenTransitioning] && !NSEqualSizes(_window.contentAspectRatio, aspect))
-        _window.contentAspectRatio = aspect;
+    if (![self fullscreenTransitioning]) [self updateVideoAspectConstraint:!fullscreen && !_nativeFullscreen];
 }
 
 - (BOOL)fullscreenTransitioning
@@ -1478,8 +1488,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     _sdlFullscreenRequest = YES;
     [self detachFullscreenChrome];
-    if (!NSEqualSizes(_window.contentAspectRatio, NSZeroSize))
-        _window.contentAspectRatio = NSZeroSize;
+    [self updateVideoAspectConstraint:NO];
 }
 
 - (void)finishFullscreenRequest:(BOOL)accepted
@@ -1493,6 +1502,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     _nativeFullscreenTransition = YES;
     [self detachFullscreenChrome];
+    [self updateVideoAspectConstraint:NO];
 }
 
 - (void)windowDidEnterFullscreen:(NSNotification*)notification
@@ -1522,8 +1532,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!sdl) return;
     _nativeFullscreen = (_window.styleMask & NSWindowStyleMaskFullScreen) ||
                         (SDL_GetWindowFlags(sdl) & SDL_WINDOW_FULLSCREEN);
-    const NSSize aspect = _nativeFullscreen ? NSZeroSize : _videoAspect;
-    if (!NSEqualSizes(_window.contentAspectRatio, aspect)) _window.contentAspectRatio = aspect;
+    [self updateVideoAspectConstraint:!_nativeFullscreen];
     if (_nativeFullscreen) {
         [self hideQtTitleBar];
         _qtTitleSpacer.hidden = YES;
