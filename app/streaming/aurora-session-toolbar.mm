@@ -42,6 +42,9 @@ namespace {
     constexpr CGFloat ButtonHeight = 32;
     constexpr CGFloat FloatingButtonSize = 40;
     constexpr CGFloat FloatingButtonRadius = 13;
+    constexpr CGFloat ControlPanelWidth = 288;
+    constexpr CGFloat ControlPanelInset = 6;
+    constexpr CGFloat ControlLabelRowHeight = 25;
     constexpr CGFloat FloatingButtonInset = 14;
     NSString* const ControlCenterSymbol = @"AuroraSessionControlCenter";
     NSString* const ContextItem = @"AuroraSessionContext";
@@ -1758,10 +1761,22 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     return YES;
 }
 
+- (void)resizeControlPage:(NSScrollView*)scroll contentHeight:(CGFloat)contentHeight
+{
+    CGFloat available = NSHeight(_window.contentView.bounds) - 32;
+    if (_window.screen) available = std::min(available, NSHeight(_window.screen.visibleFrame) - 100);
+    constexpr CGFloat inset = ControlPanelInset;
+    const CGFloat panelHeight = std::min(contentHeight + 2 * inset, std::max(CGFloat(124), available));
+    const NSRect bodyFrame = scroll.documentView.frame;
+    [scroll.documentView setFrameSize:NSMakeSize(NSWidth(bodyFrame), contentHeight)];
+    scroll.frame = NSMakeRect(inset, inset, ControlPanelWidth - 2 * inset, panelHeight - 2 * inset);
+    scroll.hasVerticalScroller = contentHeight > NSHeight(scroll.frame);
+    [_controlCenter setContentSize:NSMakeSize(ControlPanelWidth, panelHeight)];
+}
+
 - (void)renderControlCenter
 {
     if (!_controlCenter || _appearanceEditor) return;
-    constexpr CGFloat width = 288;
     NSView* root = _controlCenter.contentView;
     _bitrateLabel = nil;
     _bitrateFeedback = nil;
@@ -1792,7 +1807,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         field.font = [NSFont systemFontOfSize:muted ? 12 : 13];
         field.frame = NSMakeRect(8, y + 4, 258, 18);
         [body addSubview:field];
-        y += 25;
+        y += ControlLabelRowHeight;
         return field;
     };
     auto choice = [&](NSString* title, NSString* key, NSArray<NSString*>* labels, NSArray<NSString*>* values) {
@@ -2029,22 +2044,19 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             _sessionSafetyMessage = label(@"", YES);
             [body addSubview:_sessionSafetyRetry];
             [self updateSessionSafety];
+            if (_sessionSafetyMessage.hidden && _sessionSafetyRetry.hidden)
+                y -= ControlLabelRowHeight;
             break;
         }
         }
     }
 
-    CGFloat available = NSHeight(_window.contentView.bounds) - 32;
-    if (_window.screen) available = std::min(available, NSHeight(_window.screen.visibleFrame) - 100);
-    const CGFloat height = std::min(y + 12, std::max(CGFloat(124), available));
-    body.frame = NSMakeRect(0, 0, 274, y);
-    auto* scroll = [[[NSScrollView alloc] initWithFrame:NSMakeRect(6, 6, width - 12, height - 12)] autorelease];
+    auto* scroll = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
     scroll.drawsBackground = NO;
-    scroll.hasVerticalScroller = y > height - 12;
     scroll.scrollerStyle = NSScrollerStyleOverlay;
     scroll.documentView = body;
-    [_controlCenter setContentSize:NSMakeSize(width, height)];
     [root addSubview:scroll];
+    [self resizeControlPage:scroll contentHeight:y];
     [scroll.contentView scrollToPoint:NSZeroPoint];
     [_controlCenter recalculateKeyViewLoop];
     _controlCenter.initialFirstResponder = _controlCenter.keyboardNavigation ? body.subviews.firstObject : nil;
@@ -3144,6 +3156,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
     const bool busy = [self sessionSafetyPending];
     const bool direct = [self canChooseUnconfirmedSafety];
+    const bool hadFooter = !_sessionSafetyMessage.hidden || !_sessionSafetyRetry.hidden;
     NSArray<NSString*>* help = @[@"远控结束后锁定被控端屏幕。", @"立即静音，主控端仍可听到声音。", @"关闭此项后，被控端若已静音，结束时仍保持静音。"];
     NSArray<NSString*>* unavailable = @[@"被控端暂不支持结束后锁屏。", @"被控端暂不支持即时静音。", @"被控端暂不支持在远控结束后保持静音。"];
     for (size_t index = 0; index < Options.size(); ++index) {
@@ -3166,6 +3179,17 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     messageFrame.size.width = direct ? 190 : 258;
     _sessionSafetyMessage.frame = messageFrame;
     _sessionSafetyMessage.stringValue = _sessionSafety.value(QStringLiteral("message")).toString().toNSString();
+    _sessionSafetyMessage.hidden = _sessionSafetyMessage.stringValue.length == 0;
+    const bool hasFooter = !_sessionSafetyMessage.hidden || !_sessionSafetyRetry.hidden;
+    if (hadFooter != hasFooter) {
+        if (auto* scroll = _sessionSafetyMessage.enclosingScrollView) {
+            // Both footer controls start on one label row after the last switch.
+            const CGFloat rowsHeight = NSMinY(messageFrame) - 4;
+            [self resizeControlPage:scroll contentHeight:rowsHeight + (hasFooter ? ControlLabelRowHeight : 0)];
+            [_controlCenter recalculateKeyViewLoop];
+            if (_controlCenter.visible) [self positionControlCenter];
+        }
+    }
 }
 
 - (void)changeSessionSafety:(NSSwitch*)sender
