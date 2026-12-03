@@ -74,8 +74,10 @@ namespace {
         QByteArray reply;
         timeout.start();
         child.start();
-        while (session.live && child.state() != QProcess::NotRunning && !timeout.hasExpired(timeoutMs)) {
-            child.waitForFinished(80);
+        while (session.live && child.state() != QProcess::NotRunning) {
+            const auto remaining = timeoutMs - timeout.elapsed();
+            if (remaining <= 0) break;
+            child.waitForFinished(static_cast<int>(std::min<qint64>(remaining, 80)));
             reply += child.read(replyLimit + 1 - reply.size());
             if (reply.size() > replyLimit) break;
         }
@@ -1861,11 +1863,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_controlPage == 1 && (_bitrateMode == BitrateMode::Unchecked || _bitrateMode == BitrateMode::Retry)) {
         [self requestBitrate:AuroraBitrate::Request{}];
     }
-    if (_controlPage == 4) {
-        if (privacy && (!privacy->lastStatusCheck.isValid() || privacy->lastStatusCheck.hasExpired(3000)))
-            [self requestPrivacy:AuroraPrivacyOperation::Status];
-        [self runSessionSafetyAction:QStringLiteral("status")];
-    }
 }
 
 - (void)runControlAction:(NSButton*)button
@@ -2776,11 +2773,16 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, busyKey, messageKey] {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        auto reply = runSessionSafety(*session, sessionId, action);
+        const auto status = QStringLiteral("status");
+        const bool reading = action == status;
+        auto reply = reading ? runSessionSafety(*session, sessionId, status, AuroraSessionStatusTimeoutMs)
+                             : runSessionSafety(*session, sessionId, action);
         // Recheck a queued action with status only. Never replay a mutation.
-        for (int attempt = 0; attempt < 3 && session->live && reply == "pending"; ++attempt) {
-            QThread::msleep(250);
-            reply = runSessionSafety(*session, sessionId, QStringLiteral("status"));
+        if (!reading) {
+            for (int attempt = 0; attempt < 3 && session->live && reply == "pending"; ++attempt) {
+                QThread::msleep(250);
+                reply = runSessionSafety(*session, sessionId, status, AuroraSessionStatusTimeoutMs);
+            }
         }
         if (!session->live) return;
 
@@ -2800,7 +2802,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 for (const auto& option : AuroraMacSessionSafety::Options)
                     state.insert(QLatin1String(option.available), false);
                 if (reply == "unsupported") message = QStringLiteral("被控端不支持此会话安全设置。");
-                else if (reply == "pending") message = QStringLiteral("被控端仍在处理。重新打开安全面板可查看结果。");
+                else if (reply == "pending" && !reading) message = QStringLiteral("被控端仍在处理，设置结果尚未确认。");
                 else if (reply == "rejected") message = QStringLiteral("被控端拒绝了安全设置请求。");
                 else if (reply == "failed") message = QStringLiteral("被控端未能应用安全设置。");
                 else message = QStringLiteral("暂时无法确认被控端的安全状态。");
@@ -2825,7 +2827,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
     privacy->busy = true;
     privacy->changeRejected = false;
-    privacy->lastStatusCheck.start();
     [self updatePrivacyMenu];
 
     const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
@@ -2846,7 +2847,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 return;
             }
             current->busy = false;
-            current->lastStatusCheck.restart();
             current->state = result;
             const auto choice = std::find_if(PrivacyChoices.begin(), PrivacyChoices.end(),
                 [operation](const PrivacyChoice& option) { return option.operation == operation; });
@@ -2974,11 +2974,12 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
         objc_setAssociatedObject(native, &ControllerKey, controller, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [controller release];
         [controller updateConnectionQuality:connectionPoor];
-        [controller updatePrivacyMenu];
-    }
 
-    if (privacy && !privacy->lastStatusCheck.isValid())
+        // The playback window is created after the paired stream starts.
+        // Read once here and render the cached results whenever Safety opens.
         [controller requestPrivacy:AuroraPrivacyOperation::Status];
+        [controller runSessionSafetyAction:QStringLiteral("status")];
+    }
 
     [controller setVideoWidth:videoWidth height:videoHeight fullscreen:fullscreen];
     if ([controller fullscreenTransitioning]) return false;

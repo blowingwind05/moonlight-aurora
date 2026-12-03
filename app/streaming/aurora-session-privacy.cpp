@@ -54,9 +54,11 @@ struct SessionCommandOutcome {
     int exitCode = -1;
 };
 
+static constexpr int SessionCommandTimeoutMs = 8000;
+
 static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, const QString& command,
                                           const QStringList& options, int maxOutput, const std::atomic<bool>& live,
-                                          int timeoutMs = 8000, const std::atomic<bool>* editorLive = nullptr,
+                                          int timeoutMs = SessionCommandTimeoutMs, const std::atomic<bool>* editorLive = nullptr,
                                           SessionCommandOutcome* outcome = nullptr)
 {
     const auto canRun = [&] { return live && (!editorLive || *editorLive); };
@@ -166,7 +168,8 @@ AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, Au
     case AuroraPrivacyOperation::DisplayOff: verb = "display-off"; break;
     }
     const auto output = runAuroraSessionCommand(target, QStringLiteral("privacy"),
-        {QString::fromLatin1(verb)}, 16, live);
+        {QString::fromLatin1(verb)}, 16, live,
+        operation == AuroraPrivacyOperation::Status ? AuroraSessionStatusTimeoutMs : SessionCommandTimeoutMs);
     if (output == "on") return AuroraPrivacyState::On;
     if (output == "off") return AuroraPrivacyState::Off;
     if (output == "display-off") return AuroraPrivacyState::DisplayOff;

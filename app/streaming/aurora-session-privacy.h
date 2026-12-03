@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QByteArray>
-#include <QElapsedTimer>
 #include <QProcessEnvironment>
 #include <QString>
 
@@ -11,6 +10,8 @@
 
 class NvAddress;
 namespace AuroraBitrate { struct Request; }
+
+inline constexpr int AuroraSessionStatusTimeoutMs = 2500;
 
 enum class AuroraPrivacyOperation {
     Status,
@@ -68,7 +69,6 @@ struct AuroraSessionPrivacy {
 
     // Menu state belongs to the AppKit thread. The worker only reads live and target.
     AuroraPrivacyState state = AuroraPrivacyState::Unknown;
-    QElapsedTimer lastStatusCheck;
     bool busy = false;
     bool bitrateBusy = false;
     bool safetyEnding = false;
