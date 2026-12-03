@@ -949,6 +949,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     std::array<NSPopUpButton*, AuroraMacSessionSafety::Options.size()> _sessionSafetyChoices;
     NSTextField* _sessionSafetyMessage;
     NSButton* _sessionSafetyRetry;
+    quint64 _sessionSafetyRevision;
+    bool _sessionSafetyReading;
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
@@ -3119,7 +3121,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         choices.toolTip = help[index];
     }
     _sessionSafetyRetry.hidden = !direct;
-    _sessionSafetyRetry.enabled = direct && !busy;
+    _sessionSafetyRetry.enabled = direct && !busy && !_sessionSafetyReading;
     auto messageFrame = _sessionSafetyMessage.frame;
     messageFrame.size.width = direct ? 190 : 258;
     _sessionSafetyMessage.frame = messageFrame;
@@ -3170,21 +3172,28 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     const auto busyKey = QStringLiteral("busy");
     const auto messageKey = QStringLiteral("message");
+    const auto status = QStringLiteral("status");
+    const bool reading = action == status;
     if (_sessionSafetyEnding || _sessionSafety.value(busyKey).toBool() || !privacy || !privacy->live ||
-        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) return;
+        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty() || (reading && _sessionSafetyReading)) return;
 
-    const bool reading = action == QLatin1String("status");
     if (reading && !_sessionSafety.value(QStringLiteral("commandAvailable")).toBool()) return;
     if (!reading) _sessionSafetyBackoff.reset();
     _sessionSafetyReadDue.reset();
-    _sessionSafety.insert(busyKey, true);
-    _sessionSafety.insert(messageKey, QStringLiteral("正在确认被控端安全状态…"));
+    // A background read never disables the controls. A later action
+    // supersedes it, so a stale snapshot cannot overwrite a confirmed change.
+    const auto revision = ++_sessionSafetyRevision;
+    _sessionSafetyReading = reading;
+    if (!reading) {
+        _sessionSafety.insert(busyKey, true);
+        _sessionSafety.insert(messageKey, QStringLiteral("正在确认被控端安全状态…"));
+    }
     [self updateSessionSafety];
 
     const auto sessionId = _sessionSafetyId;
     const auto windowId = streamWindowId;
     const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
-    QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, reading, busyKey, messageKey] {
+    QThreadPool::globalInstance()->start([weak, windowId, sessionId, revision, action, reading, busyKey, messageKey] {
         const auto session = weak.lock();
         if (!session || !session->live) return;
         const auto reply = reading ? runSessionSafety(*session, sessionId, action, AuroraSessionStatusTimeoutMs)
@@ -3196,7 +3205,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             const auto current = weak.lock();
             if (!current || !current->live) return;
             auto* toolbar = auroraToolbar(nativeWindow(SDL_GetWindowFromID(windowId)));
-            if (!toolbar || toolbar->privacy != current || toolbar->_sessionSafetyId != sessionId) return;
+            if (!toolbar || toolbar->privacy != current || toolbar->_sessionSafetyId != sessionId ||
+                toolbar->_sessionSafetyRevision != revision || toolbar->_sessionSafetyEnding) return;
+
+            toolbar->_sessionSafetyReading = false;
 
             auto& state = toolbar->_sessionSafety;
             QString message;
