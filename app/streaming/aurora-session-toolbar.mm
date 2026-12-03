@@ -954,6 +954,9 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     std::array<NSSwitch*, AuroraMacSessionSafety::Options.size()> _sessionSafetySwitches;
     std::array<NSSegmentedControl*, AuroraMacSessionSafety::Options.size()> _sessionSafetyChoices;
     NSTextField* _sessionSafetyMessage;
+    quint64 _sessionSafetyRevision;
+    bool _sessionSafetyReading;
+    bool _sessionSafetyRetried;
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
@@ -1022,6 +1025,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)chooseSessionSafety:(NSSegmentedControl*)sender;
 - (void)requestSessionSafety:(const QString&)option enabled:(BOOL)enabled;
 - (void)runSessionSafetyAction:(const QString&)action;
+- (void)retryUnconfirmedSessionSafety;
 - (void)checkCaptureGain;
 - (BOOL)captureGainPending;
 - (void)sendCaptureGainRequest:(int)value;
@@ -2039,6 +2043,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_controlPage == 1 && (_bitrateMode == BitrateMode::Unchecked || _bitrateMode == BitrateMode::Retry)) {
         [self requestBitrate:AuroraBitrate::Request{}];
     }
+    if (_controlPage == 4) [self retryUnconfirmedSessionSafety];
 }
 
 - (void)runControlAction:(NSButton*)button
@@ -3131,21 +3136,27 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     const auto busyKey = QStringLiteral("busy");
     const auto messageKey = QStringLiteral("message");
+    const auto status = QStringLiteral("status");
+    const bool reading = action == status;
     if (_sessionSafetyEnding || _sessionSafety.value(busyKey).toBool() || !privacy || !privacy->live ||
-        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) return;
+        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty() || (reading && _sessionSafetyReading)) return;
 
-    _sessionSafety.insert(busyKey, true);
-    _sessionSafety.insert(messageKey, QStringLiteral("正在确认被控端安全状态…"));
-    [self updateSessionSafety];
+    // A background read never disables the controls. A later action
+    // supersedes it, so a stale snapshot cannot overwrite a confirmed change.
+    const auto revision = ++_sessionSafetyRevision;
+    _sessionSafetyReading = reading;
+    if (!reading) {
+        _sessionSafety.insert(busyKey, true);
+        _sessionSafety.insert(messageKey, QStringLiteral("正在确认被控端安全状态…"));
+        [self updateSessionSafety];
+    }
 
     const auto sessionId = _sessionSafetyId;
     const auto windowId = streamWindowId;
     const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
-    QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, busyKey, messageKey] {
+    QThreadPool::globalInstance()->start([weak, windowId, sessionId, revision, action, status, reading, busyKey, messageKey] {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        const auto status = QStringLiteral("status");
-        const bool reading = action == status;
         auto reply = reading ? runSessionSafety(*session, sessionId, status, AuroraSessionStatusTimeoutMs)
                              : runSessionSafety(*session, sessionId, action);
         // Recheck a queued action with status only. Never replay a mutation.
@@ -3162,7 +3173,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             const auto current = weak.lock();
             if (!current || !current->live) return;
             auto* toolbar = auroraToolbar(nativeWindow(SDL_GetWindowFromID(windowId)));
-            if (!toolbar || toolbar->privacy != current || toolbar->_sessionSafetyId != sessionId) return;
+            if (!toolbar || toolbar->privacy != current || toolbar->_sessionSafetyId != sessionId ||
+                toolbar->_sessionSafetyRevision != revision || toolbar->_sessionSafetyEnding) return;
+
+            toolbar->_sessionSafetyReading = false;
 
             auto& state = toolbar->_sessionSafety;
             QString message;
@@ -3189,9 +3203,19 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             state.insert(busyKey, false);
             state.insert(messageKey, message);
             [toolbar updateSessionSafety];
+            if (reading && confirmed.isEmpty()) [toolbar retryUnconfirmedSessionSafety];
         });
         CFRunLoopWakeUp(mainLoop);
     });
+}
+
+- (void)retryUnconfirmedSessionSafety
+{
+    if (_controlPage != 4 || !_controlCenter.visible || _sessionSafetyEnding || _sessionSafetyReading ||
+        _sessionSafetyRetried || [self sessionSafetyPending] || ![self canChooseUnconfirmedSafety]) return;
+
+    _sessionSafetyRetried = true;
+    [self runSessionSafetyAction:QStringLiteral("status")];
 }
 
 - (void)updatePrivacyMenu
