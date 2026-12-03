@@ -28,6 +28,8 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <optional>
+#include <utility>
 
 namespace {
     constexpr CGFloat GroupHeight = 44;
@@ -50,6 +52,45 @@ namespace {
         QTemporaryDir files;
         std::atomic<bool> live{true};
     };
+
+    // Keep the thumb and the queued request independent of replies from the host.
+    struct CaptureGain {
+        std::optional<int> confirmed;
+        std::optional<int> selected;
+        std::optional<int> queued;
+        bool inFlight = false;
+        bool unconfirmed = false;
+
+        void select(int value)
+        {
+            selected = queued = value;
+        }
+
+        std::optional<int> take()
+        {
+            if (inFlight) return {};
+            auto latest = std::exchange(queued, std::nullopt);
+            if (latest == confirmed && !unconfirmed) return {};
+            return latest;
+        }
+
+        void finish(std::optional<int> reply)
+        {
+            inFlight = false;
+            unconfirmed = !reply;
+            if (reply) confirmed = reply;
+        }
+    };
+
+    std::optional<int> parseCaptureGain(const QByteArray& reply)
+    {
+        if (!reply.startsWith("gain ")) return {};
+        bool valid = false;
+        const int value = reply.mid(5).toInt(&valid);
+        if (!valid || value < 0 || value > 100 || reply != QByteArrayLiteral("gain ") + QByteArray::number(value))
+            return {};
+        return value;
+    }
 
     QByteArray runSessionSafety(const AuroraSessionPrivacy& session,
                                 const QString& sessionId, const QString& action, int timeoutMs = 8000)
@@ -760,6 +801,30 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (BOOL)isFlipped { return YES; }
 @end
 
+@interface AuroraCaptureGainSlider : NSSlider {
+    BOOL _trackingGain;
+}
+@property(nonatomic, readonly) BOOL trackingGain;
+@end
+
+@implementation AuroraCaptureGainSlider
+- (BOOL)trackingGain { return _trackingGain; }
+
+- (void)mouseDown:(NSEvent*)event
+{
+    [self retain];
+    id target = [self.target retain];
+    _trackingGain = YES;
+    [super mouseDown:event];
+    _trackingGain = NO;
+    // Forward the released value even if AppKit already sent a drag action for it.
+    if (target && self.target == target && self.window)
+        [self sendAction:self.action to:target];
+    [target release];
+    [self release];
+}
+@end
+
 @interface AuroraControlPanel : NSPanel {
     NSControl* _keyboardControl;
     BOOL _keyboardNavigation;
@@ -863,6 +928,9 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     bool _sessionSafetyEnding;
     QVariantMap _sessionSafety;
     bool _audioShowsNextConnectionMute;
+    CaptureGain _captureGain;
+    AuroraCaptureGainSlider* _captureGainSlider;
+    NSTextField* _captureGainLabel;
     std::array<NSSwitch*, AuroraMacSessionSafety::Options.size()> _sessionSafetySwitches;
     std::array<NSSegmentedControl*, AuroraMacSessionSafety::Options.size()> _sessionSafetyChoices;
     NSTextField* _sessionSafetyMessage;
@@ -930,6 +998,11 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)chooseSessionSafety:(NSSegmentedControl*)sender;
 - (void)requestSessionSafety:(const QString&)option enabled:(BOOL)enabled;
 - (void)runSessionSafetyAction:(const QString&)action;
+- (void)checkCaptureGain;
+- (BOOL)captureGainPending;
+- (void)sendCaptureGainRequest:(int)value;
+- (void)flushCaptureGain;
+- (void)updateCaptureGainConfirmation;
 - (void)updateBitrateControls;
 - (void)requestBitrate:(const AuroraBitrate::Request&)request;
 - (void)finishBitrateRequest:(const AuroraBitrate::Request&)request reply:(const QByteArray&)reply;
@@ -1642,6 +1715,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _bitrateLabel = nil;
     _bitrateFeedback = nil;
     _bitrateSlider = nil;
+    _captureGainSlider = nil;
+    _captureGainLabel = nil;
     [self clearSessionSafetyControls];
     [_controlCenter makeFirstResponder:nil];
     _controlCenter.initialFirstResponder = nil;
@@ -1736,7 +1811,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             static_cast<NSInteger>(AuroraToolbarAction::Disconnect));
     } else {
         row(titles[_controlPage - 1], @"arrow.left", @selector(openControlPage:), 0);
-        if (_controlPage != 4) {
+        if (_controlPage != 4 && (_controlPage != 2 || !_captureGain.confirmed)) {
             auto* note = [NSTextField labelWithString:@"下次连接生效"];
             note.font = [NSFont systemFontOfSize:11];
             note.textColor = rgb(0x526176);
@@ -1772,13 +1847,41 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             toggle(@"HDR", @"hdr");
             break;
         }
-        case 2:
+        case 2: {
+            if (_captureGain.confirmed) {
+                auto* title = label(@"采集音量");
+                _captureGainLabel = [NSTextField labelWithString:@""];
+                _captureGainLabel.identifier = @"capture-audio-gain-confirmed";
+                _captureGainLabel.font = [NSFont systemFontOfSize:12];
+                _captureGainLabel.textColor = rgb(0x526176);
+                _captureGainLabel.alignment = NSTextAlignmentRight;
+                _captureGainLabel.frame = NSMakeRect(126, NSMinY(title.frame), 140, 18);
+                [body addSubview:_captureGainLabel];
+                [self updateCaptureGainConfirmation];
+
+                auto* gain = [[[AuroraCaptureGainSlider alloc] initWithFrame:NSMakeRect(8, y, 258, 25)] autorelease];
+                gain.identifier = @"capture-audio-gain";
+                gain.minValue = 0;
+                gain.maxValue = 100;
+                gain.intValue = _captureGain.selected.value_or(*_captureGain.confirmed);
+                gain.continuous = YES;
+                gain.focusRingType = NSFocusRingTypeNone;
+                gain.enabled = privacy && privacy->live && !_sessionSafetyEnding;
+                gain.target = self;
+                gain.action = @selector(changeCaptureGain:);
+                [gain setAccessibilityLabel:@"采集音量（百分比）"];
+                [body addSubview:gain];
+                _captureGainSlider = gain;
+                y += 29;
+                label(@"音频配置下次连接生效", YES);
+            }
             choice(@"音频配置", @"audio-config", @[@"立体声", @"5.1 环绕声", @"7.1 环绕声"],
                    @[@"stereo", @"5.1-surround", @"7.1-surround"]);
             _audioShowsNextConnectionMute = [self offersNextConnectionMute];
             if (_audioShowsNextConnectionMute)
                 toggle(@"远端扬声器静音", @"audio-on-host", YES);
             break;
+        }
         case 3:
             choice(@"鼠标模式", @"absolute-mouse", @[@"桌面指针", @"锁定鼠标"], @[@"on", @"off"]);
             toggle(@"交换鼠标左右键", @"mouse-buttons-swap");
@@ -2315,6 +2418,80 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self saveControlValue:enabled ? @"on" : @"off" forKey:sender.identifier];
 }
 
+- (void)checkCaptureGain
+{
+    [self sendCaptureGainRequest:-1];
+}
+
+- (BOOL)captureGainPending
+{
+    return _captureGain.inFlight && !_sessionSafetyEnding && privacy && privacy->live;
+}
+
+- (void)changeCaptureGain:(AuroraCaptureGainSlider*)sender
+{
+    if (!_controlCenter.visible || _controlPage != 2 || sender != _captureGainSlider ||
+        !sender.enabled || !_captureGain.confirmed ||
+        _sessionSafetyEnding || !privacy || !privacy->live) return;
+    _captureGain.select(std::clamp(static_cast<int>(std::lround(sender.doubleValue)), 0, 100));
+    [self flushCaptureGain];
+    // A separate Safety reply can change the legacy mute row while the slider is tracking.
+    if (!sender.trackingGain && _controlCenter.visible && _controlPage == 2 &&
+        _audioShowsNextConnectionMute != [self offersNextConnectionMute])
+        [self renderControlCenter];
+}
+
+- (void)flushCaptureGain
+{
+    if (_sessionSafetyEnding || !privacy || !privacy->live) return;
+    if (const auto value = _captureGain.take())
+        [self sendCaptureGainRequest:*value];
+}
+
+- (void)updateCaptureGainConfirmation
+{
+    if (!_captureGainLabel || !_captureGain.confirmed) return;
+    const auto applied = *_captureGain.confirmed;
+    _captureGainLabel.stringValue = _captureGain.unconfirmed
+        ? [NSString stringWithFormat:@"未确认 · 上次 %d%%", applied]
+        : [NSString stringWithFormat:@"已确认 %d%%", applied];
+}
+
+- (void)sendCaptureGainRequest:(int)value
+{
+    if (_captureGain.inFlight || _sessionSafetyEnding || !privacy || !privacy->live ||
+        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) return;
+
+    _captureGain.inFlight = true;
+    const bool reading = value < 0;
+    const auto action = reading ? QStringLiteral("gain-status") : QStringLiteral("gain-%1").arg(value);
+    const auto sessionId = _sessionSafetyId;
+    const auto windowId = streamWindowId;
+    const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
+    QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, reading] {
+        const auto session = weak.lock();
+        if (!session || !session->live) return;
+        const auto gain = parseCaptureGain(runSessionSafety(*session, sessionId, action, AuroraSessionStatusTimeoutMs));
+        if (!session->live) return;
+        const auto mainLoop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
+            const auto current = weak.lock();
+            if (!current || !current->live) return;
+            auto* toolbar = auroraToolbar(nativeWindow(SDL_GetWindowFromID(windowId)));
+            if (!toolbar || toolbar->privacy != current || toolbar->_sessionSafetyId != sessionId ||
+                toolbar->_sessionSafetyEnding) return;
+
+            toolbar->_captureGain.finish(gain);
+            if (reading && gain && toolbar->_controlCenter.visible && toolbar->_controlPage == 2)
+                [toolbar renderControlCenter];
+            else
+                [toolbar updateCaptureGainConfirmation];
+            [toolbar flushCaptureGain];
+        });
+        CFRunLoopWakeUp(mainLoop);
+    });
+}
+
 - (void)changeControlBitrate:(NSSlider*)sender
 {
     if (sender != _bitrateSlider || !sender.enabled || !privacy || !privacy->live || privacy->bitrateBusy) return;
@@ -2763,7 +2940,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     using AuroraMacSessionSafety::Options;
     if (_qtTitle) _qtTitle->setSessionSafety(_sessionSafety);
-    if (_controlCenter.visible && _controlPage == 2 && _audioShowsNextConnectionMute != [self offersNextConnectionMute])
+    if (_controlCenter.visible && _controlPage == 2 && !_captureGainSlider.trackingGain &&
+        _audioShowsNextConnectionMute != [self offersNextConnectionMute])
         [self renderControlCenter];
     if (!_sessionSafetyMessage) return;
 
@@ -3041,9 +3219,10 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
         [controller updateConnectionQuality:connectionPoor];
 
         // The playback window is created after the paired stream starts.
-        // Read once here and render the cached results whenever Safety opens.
+        // Read once here and render the cached results when the panels open.
         [controller requestPrivacy:AuroraPrivacyOperation::Status];
         [controller runSessionSafetyAction:QStringLiteral("status")];
+        [controller checkCaptureGain];
     }
 
     [controller setVideoWidth:videoWidth height:videoHeight fullscreen:fullscreen];
@@ -3066,7 +3245,7 @@ bool serviceAuroraQtChrome(SDL_Window* window)
     auto* toolbar = auroraToolbar(nativeWindow(window));
     const bool switching = [toolbar displaySwitchPending];
     if (!qtTitleVisible && !qtControlsVisible && !qtAppearanceVisible && !switching &&
-        ![toolbar sessionSafetyPending]) return false;
+        ![toolbar sessionSafetyPending] && ![toolbar captureGainPending]) return false;
     // Cocoa's common run-loop sources flush QPA/Quick without taking native
     // NSEvents away from SDL_WaitEventTimeout's Cocoa dispatcher.
     @autoreleasepool {
@@ -3078,7 +3257,7 @@ bool serviceAuroraQtChrome(SDL_Window* window)
             [toolbar checkDisplays];
     }
     return qtTitleVisible || qtControlsVisible || qtAppearanceVisible ||
-           [toolbar displaySwitchPending] || [toolbar sessionSafetyPending];
+           [toolbar displaySwitchPending] || [toolbar sessionSafetyPending] || [toolbar captureGainPending];
 }
 
 bool auroraRouteLocalSessionKey(SDL_Window* window, const SDL_KeyboardEvent& key, bool captureActive)
