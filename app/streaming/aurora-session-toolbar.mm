@@ -82,8 +82,12 @@ namespace {
         std::optional<int> confirmed;
         std::optional<int> selected;
         std::optional<int> queued;
+        std::optional<int> awaitingReadback;
+        std::optional<QDeadlineTimer> readDue;
+        Aurora::StreamSession::SafetyReadBackoff backoff;
         bool inFlight = false;
         bool unconfirmed = false;
+        bool unsupported = false;
 
         void select(int value)
         {
@@ -1035,6 +1039,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)checkSessionSafety;
 - (void)restoreSessionSafety;
 - (void)checkCaptureGain;
+- (void)retryCaptureGainIfDue;
 - (BOOL)captureGainPending;
 - (void)sendCaptureGainRequest:(int)value;
 - (void)flushCaptureGain;
@@ -1757,12 +1762,23 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         else if (privacy->changeRejected)
             privacyMessage = QStringLiteral("被控端未确认所选模式");
     }
+    const bool gainAvailable = _captureGain.confirmed.has_value() && !_captureGain.unsupported;
+    const bool gainPending = !_captureGain.unsupported &&
+        (_captureGain.awaitingReadback || (!gainAvailable && hasTarget && !_sessionSafetyId.isEmpty()));
+    QString gainMessage;
+    if (_captureGain.unsupported)
+        gainMessage = QStringLiteral("被控端暂不支持采集音量。");
+    else if (gainPending)
+        gainMessage = gainAvailable ? QStringLiteral("正在核对采集音量…") : QStringLiteral("正在读取采集音量…");
+    else if (_captureGain.unconfirmed)
+        gainMessage = QStringLiteral("被控端未确认采集音量调整。");
     const QVariantMap gain{
-        {QStringLiteral("available"), _captureGain.confirmed.has_value()},
-        {QStringLiteral("writable"), _captureGain.confirmed.has_value() && hasTarget && !_sessionSafetyEnding},
+        {QStringLiteral("available"), gainAvailable},
+        {QStringLiteral("writable"), gainAvailable && hasTarget && !_sessionSafetyEnding},
+        {QStringLiteral("pending"), gainPending},
         {QStringLiteral("value"), _captureGain.selected.value_or(_captureGain.confirmed.value_or(0))},
         {QStringLiteral("confirmedValue"), _captureGain.confirmed ? QVariant(*_captureGain.confirmed) : QVariant()},
-        {QStringLiteral("message"), _captureGain.unconfirmed ? QStringLiteral("被控端未确认采集音量调整。") : QString()},
+        {QStringLiteral("message"), gainMessage},
     };
     QString feedback = _reconfigurationMessage;
     if (feedback.isEmpty() && _controlPage == 1) {
@@ -2185,6 +2201,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_controlPage == 1 && (_bitrateMode == BitrateMode::Unchecked || _bitrateMode == BitrateMode::Retry)) {
         [self requestBitrate:AuroraBitrate::Request{}];
     }
+    if (_controlPage == 2)
+        [self checkCaptureGain];
     if (_controlPage == 4 && [self canChooseUnconfirmedSafety]) {
         [self runSessionSafetyAction:QStringLiteral("status")];
     }
@@ -2721,7 +2739,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)checkCaptureGain
 {
-    [self sendCaptureGainRequest:-1];
+    if (!_captureGain.unsupported && (!_captureGain.confirmed || _captureGain.awaitingReadback))
+        [self sendCaptureGainRequest:-1];
+}
+
+- (void)retryCaptureGainIfDue
+{
+    if (_captureGain.readDue && _captureGain.readDue->hasExpired())
+        [self checkCaptureGain];
 }
 
 - (BOOL)captureGainPending
@@ -2743,7 +2768,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)requestControlGain:(int)value
 {
-    if (value < 0 || value > 100 || !_captureGain.confirmed || _sessionSafetyEnding || !privacy || !privacy->live)
+    if (value < 0 || value > 100 || !_captureGain.confirmed || _captureGain.unsupported ||
+        _sessionSafetyEnding || !privacy || !privacy->live)
         return;
     _captureGain.select(value);
     _captureGainPreferencePending = false;
@@ -2753,7 +2779,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)flushCaptureGain
 {
-    if (_sessionSafetyEnding || !privacy || !privacy->live) return;
+    if (_sessionSafetyEnding || !privacy || !privacy->live || _captureGain.awaitingReadback || _captureGain.unsupported) return;
     if (const auto value = _captureGain.take())
         [self sendCaptureGainRequest:*value];
 }
@@ -2770,10 +2796,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)sendCaptureGainRequest:(int)value
 {
-    if (_captureGain.inFlight || _sessionSafetyEnding || !privacy || !privacy->live ||
+    if (_captureGain.inFlight || _captureGain.unsupported || _sessionSafetyEnding || !privacy || !privacy->live ||
         privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) return;
 
     _captureGain.inFlight = true;
+    _captureGain.readDue.reset();
     const bool reading = value < 0;
     const auto action = reading ? QStringLiteral("gain-status") : QStringLiteral("gain-%1").arg(value);
     const auto sessionId = _sessionSafetyId;
@@ -2795,8 +2822,22 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 toolbar->_sessionSafetyEnding) return;
 
             toolbar->_captureGain.finish(gain);
-            if (gain && !reading && value == *gain)
-                [toolbar saveControlValue:[NSString stringWithFormat:@"%d", value] forKey:@"capture-audio-gain"];
+            auto& capture = toolbar->_captureGain;
+            if (reply == "unsupported") {
+                capture.unsupported = true;
+                capture.awaitingReadback.reset();
+                capture.queued.reset();
+            } else if (!gain) {
+                if (!reading) capture.awaitingReadback = value;
+                capture.readDue.emplace(capture.backoff.nextDelayMs());
+            } else {
+                const auto requested = reading ? capture.awaitingReadback : std::optional<int>(value);
+                capture.awaitingReadback.reset();
+                capture.backoff.reset();
+                if (!capture.queued) capture.selected = *gain;
+                if (requested && requested == gain)
+                    [toolbar saveControlValue:[NSString stringWithFormat:@"%d", *gain] forKey:@"capture-audio-gain"];
+            }
             if (reading && gain && std::exchange(toolbar->_captureGainPreferencePending, false)) {
                 auto* remembered = toolbar->_preferences[@"capture-audio-gain"];
                 const int saved = remembered.intValue;
@@ -3728,6 +3769,7 @@ bool serviceAuroraQtChrome(SDL_Window* window)
 {
     auto* toolbar = auroraToolbar(nativeWindow(window));
     [toolbar checkSessionSafety];
+    [toolbar retryCaptureGainIfDue];
     const bool switching = [toolbar displaySwitchPending];
     const bool refreshingDisplay = [toolbar privacyDisplayRefreshPending];
     if (!qtTitleVisible && !qtControlsVisible && !qtAppearanceVisible && !switching &&
