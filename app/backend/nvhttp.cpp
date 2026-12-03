@@ -4,9 +4,9 @@
 #endif
 #ifdef AURORA_STREAM_RUNTIME
 #include "../AuroraStreamEntry.h"
+#include "../AuroraStreamSessionSafety.h"
 #include "aurora-bitrate.h"
 #include <QRegularExpression>
-#include <algorithm>
 #endif
 #include <Limelight.h>
 
@@ -640,17 +640,12 @@ QByteArray NvHTTP::sendAuroraSessionSafety(const QString& sessionId, const QStri
                 response == "pending" || response == "unsupported") {
             return response;
         }
+        const std::string_view record(response.constData(), static_cast<std::size_t>(response.size()));
         if (gainRequest) {
-            static const QRegularExpression gainResponse(QStringLiteral(R"(\Again (?:100|[1-9][0-9]?|0)\z)"));
-            if (gainResponse.match(QString::fromLatin1(response)).hasMatch()) return response;
+            if (Aurora::StreamSession::parseCaptureGain(record)) return response;
             throw GfeHttpResponseException(400, "Invalid Aurora capture gain response");
         }
-
-        const auto fields = response.split(' ');
-        if (fields.size() == 7 && fields.first() == "ok" &&
-                std::all_of(fields.cbegin() + 1, fields.cend(), [](const QByteArray& field) {
-                    return field == "0" || field == "1";
-                })) {
+        if (Aurora::StreamSession::parseSafetyState(record)) {
             return response;
         }
     }

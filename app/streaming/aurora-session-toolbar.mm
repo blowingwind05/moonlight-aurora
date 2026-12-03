@@ -4,6 +4,7 @@
 #include <vector>
 #include "aurora-session-privacy.h"
 #include "../AuroraStreamSessionProtocol.h"
+#include "../AuroraStreamSessionSafety.h"
 #include "../backend/aurora-bitrate.h"
 #include "../qt-session/AuroraMacControlsView.h"
 #include "../qt-session/AuroraMacPrivacyAppearanceView.h"
@@ -11,6 +12,7 @@
 #include "../qt-session/AuroraMacTitleBarView.h"
 #include "../qt-session/AuroraDisplayControls.h"
 #include <QCryptographicHash>
+#include <QDeadlineTimer>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QProcess>
@@ -100,16 +102,6 @@ namespace {
             if (reply) confirmed = reply;
         }
     };
-
-    std::optional<int> parseCaptureGain(const QByteArray& reply)
-    {
-        if (!reply.startsWith("gain ")) return {};
-        bool valid = false;
-        const int value = reply.mid(5).toInt(&valid);
-        if (!valid || value < 0 || value > 100 || reply != QByteArrayLiteral("gain ") + QByteArray::number(value))
-            return {};
-        return value;
-    }
 
     QByteArray runSessionSafety(const AuroraSessionPrivacy& session,
                                 const QString& sessionId, const QString& action, int timeoutMs = 8000)
@@ -947,6 +939,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     QString _sessionSafetyId;
     bool _sessionSafetyEnding;
     QVariantMap _sessionSafety;
+    Aurora::StreamSession::SafetyReadBackoff _sessionSafetyBackoff;
+    std::optional<QDeadlineTimer> _sessionSafetyReadDue;
     bool _audioShowsNextConnectionMute;
     CaptureGain _captureGain;
     AuroraCaptureGainSlider* _captureGainSlider;
@@ -1024,6 +1018,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)retrySessionSafety:(NSButton*)sender;
 - (void)requestSessionSafety:(const QString&)option enabled:(BOOL)enabled;
 - (void)runSessionSafetyAction:(const QString&)action;
+- (void)checkSessionSafety;
 - (void)checkCaptureGain;
 - (BOOL)captureGainPending;
 - (void)sendCaptureGainRequest:(int)value;
@@ -2610,7 +2605,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, reading] {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        const auto gain = parseCaptureGain(runSessionSafety(*session, sessionId, action, AuroraSessionStatusTimeoutMs));
+        const auto reply = runSessionSafety(*session, sessionId, action, AuroraSessionStatusTimeoutMs);
+        const auto gain = Aurora::StreamSession::parseCaptureGain(
+            {reply.constData(), static_cast<std::size_t>(reply.size())});
         if (!session->live) return;
         const auto mainLoop = CFRunLoopGetMain();
         CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
@@ -3163,6 +3160,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self updateSessionSafety];
 }
 
+- (void)checkSessionSafety
+{
+    if (_sessionSafetyReadDue && _sessionSafetyReadDue->hasExpired() && [self canChooseUnconfirmedSafety])
+        [self runSessionSafetyAction:QStringLiteral("status")];
+}
+
 - (void)runSessionSafetyAction:(const QString&)action
 {
     const auto busyKey = QStringLiteral("busy");
@@ -3170,6 +3173,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_sessionSafetyEnding || _sessionSafety.value(busyKey).toBool() || !privacy || !privacy->live ||
         privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) return;
 
+    const bool reading = action == QLatin1String("status");
+    if (reading && !_sessionSafety.value(QStringLiteral("commandAvailable")).toBool()) return;
+    if (!reading) _sessionSafetyBackoff.reset();
+    _sessionSafetyReadDue.reset();
     _sessionSafety.insert(busyKey, true);
     _sessionSafety.insert(messageKey, QStringLiteral("正在确认被控端安全状态…"));
     [self updateSessionSafety];
@@ -3177,25 +3184,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const auto sessionId = _sessionSafetyId;
     const auto windowId = streamWindowId;
     const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
-    QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, busyKey, messageKey] {
+    QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, reading, busyKey, messageKey] {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        const auto status = QStringLiteral("status");
-        const bool reading = action == status;
-        auto reply = reading ? runSessionSafety(*session, sessionId, status, AuroraSessionStatusTimeoutMs)
-                             : runSessionSafety(*session, sessionId, action);
-        // The host may register the session before its first video frame is sent.
-        for (int attempt = 0; reading && attempt < 2 && session->live && reply == "unavailable"; ++attempt) {
-            QThread::msleep(300);
-            reply = runSessionSafety(*session, sessionId, status, AuroraSessionStatusTimeoutMs);
-        }
-        // Recheck a queued action with status only. Never replay a mutation.
-        if (!reading) {
-            for (int attempt = 0; attempt < 3 && session->live && reply == "pending"; ++attempt) {
-                QThread::msleep(250);
-                reply = runSessionSafety(*session, sessionId, status, AuroraSessionStatusTimeoutMs);
-            }
-        }
+        const auto reply = reading ? runSessionSafety(*session, sessionId, action, AuroraSessionStatusTimeoutMs)
+                                   : runSessionSafety(*session, sessionId, action);
         if (!session->live) return;
 
         const auto mainLoop = CFRunLoopGetMain();
@@ -3230,6 +3223,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             }
             state.insert(busyKey, false);
             state.insert(messageKey, message);
+            // Queue a read after an uncertain response, including after setting changes.
+            if ([toolbar canChooseUnconfirmedSafety] && !toolbar->_sessionSafetyEnding)
+                toolbar->_sessionSafetyReadDue.emplace(toolbar->_sessionSafetyBackoff.nextDelayMs());
+            else
+                toolbar->_sessionSafetyBackoff.reset();
             [toolbar updateSessionSafety];
         });
         CFRunLoopWakeUp(mainLoop);
@@ -3395,7 +3393,7 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
         [controller updateConnectionQuality:connectionPoor];
 
         // The playback window is created after the paired stream starts.
-        // Read once here and render the cached results when the panels open.
+        // Start the first reads here. Safety can retry once the host has sent video.
         [controller requestPrivacy:AuroraPrivacyOperation::Status];
         [controller runSessionSafetyAction:QStringLiteral("status")];
         [controller checkCaptureGain];
@@ -3419,6 +3417,7 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
 bool serviceAuroraQtChrome(SDL_Window* window)
 {
     auto* toolbar = auroraToolbar(nativeWindow(window));
+    [toolbar checkSessionSafety];
     const bool switching = [toolbar displaySwitchPending];
     if (!qtTitleVisible && !qtControlsVisible && !qtAppearanceVisible && !switching &&
         ![toolbar sessionSafetyPending] && ![toolbar captureGainPending]) return false;
