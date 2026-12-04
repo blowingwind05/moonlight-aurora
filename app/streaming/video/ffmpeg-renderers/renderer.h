@@ -136,8 +136,15 @@ public:
 #ifdef AURORA_STREAM_RUNTIME
     virtual bool canConfirmAuroraPresentation() const { return false; }
     virtual bool lastAuroraPresentedFrame(uint32_t& frame) { return m_AuroraPresented->latest(frame); }
+#ifdef Q_OS_DARWIN
+    virtual bool hasAuroraReadyFrame() const { return m_AuroraReadyFrame.load(std::memory_order_acquire); }
+#endif
 
 protected:
+#ifdef Q_OS_DARWIN
+    void confirmAuroraReadyFrame() { m_AuroraReadyFrame.store(true, std::memory_order_release); }
+    std::atomic_bool m_AuroraReadyFrame {false};
+#endif
     static bool auroraVideoFrameNumber(const AVFrame* frame, uint32_t& number)
     {
         if (!frame->opaque_ref || frame->opaque_ref->size != sizeof(number) ||

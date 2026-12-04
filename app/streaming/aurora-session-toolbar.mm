@@ -949,9 +949,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     QVariantMap _sessionSafety;
     Aurora::StreamSession::SafetyReadBackoff _sessionSafetyBackoff;
     std::optional<QDeadlineTimer> _sessionSafetyReadDue;
-    QMap<QString, bool> _safetyToRestore;
-    QMap<QString, bool> _safetyToRemember;
-    QElapsedTimer _safetyRestoreWait;
+    QMap<QString, Aurora::StreamSession::SafetyChange> _safetyChanges;
     bool _privacyPreferencePending;
     bool _captureGainPreferencePending;
     std::optional<bool> _lastFullscreenForPreference;
@@ -960,9 +958,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     AuroraCaptureGainSlider* _captureGainSlider;
     NSTextField* _captureGainLabel;
     std::array<NSSwitch*, AuroraMacSessionSafety::Options.size()> _sessionSafetySwitches;
-    std::array<NSPopUpButton*, AuroraMacSessionSafety::Options.size()> _sessionSafetyChoices;
     NSTextField* _sessionSafetyMessage;
-    NSButton* _sessionSafetyRetry;
     quint64 _sessionSafetyRevision;
     bool _sessionSafetyReading;
     NSView* _controlAnchor;
@@ -1028,16 +1024,16 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)configureSessionSafety;
 - (void)clearSessionSafetyControls;
 - (BOOL)sessionSafetyPending;
-- (BOOL)canChooseUnconfirmedSafety;
+- (QVariantMap)sessionSafetySnapshot;
+- (BOOL)canWriteCaptureGain;
+- (void)restoreCaptureGain;
 - (BOOL)offersNextConnectionMute;
 - (void)updateSessionSafety;
 - (void)changeSessionSafety:(NSSwitch*)sender;
-- (void)chooseSessionSafety:(NSMenuItem*)sender;
-- (void)retrySessionSafety:(NSButton*)sender;
 - (void)requestSessionSafety:(const QString&)option enabled:(BOOL)enabled;
 - (BOOL)runSessionSafetyAction:(const QString&)action;
 - (void)checkSessionSafety;
-- (void)restoreSessionSafety;
+- (BOOL)sendPendingSafetyChange;
 - (void)checkCaptureGain;
 - (void)retryCaptureGainIfDue;
 - (BOOL)captureGainPending;
@@ -1097,7 +1093,7 @@ static AuroraSessionToolbarController* auroraToolbar(NSWindow* window)
     return window ? objc_getAssociatedObject(window, &ControllerKey) : nil;
 }
 
-static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarController* controller);
+static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarController* controller, bool preserveWindowFrame = false);
 
 @implementation AuroraSessionToolbarController
 - (instancetype)initWithWindow:(NSWindow*)window deviceName:(NSString*)name connecting:(BOOL)connecting
@@ -1242,7 +1238,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _qtTitle->onSessionSafety = [self](const QString& option, bool enabled) {
         [self requestSessionSafety:option enabled:enabled];
     };
-    _qtTitle->setSessionSafety(_sessionSafety);
+    _qtTitle->setSessionSafety([self sessionSafetySnapshot]);
     QObject::connect(_qtTitle, &QQuickWindow::frameSwapped, _qtTitle, [self] {
         _qtTitleHasFrame = YES;
         [self positionDisplayTab:nil];
@@ -1774,7 +1770,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         gainMessage = QStringLiteral("被控端未确认采集音量调整。");
     const QVariantMap gain{
         {QStringLiteral("available"), gainAvailable},
-        {QStringLiteral("writable"), gainAvailable && hasTarget && !_sessionSafetyEnding},
+        {QStringLiteral("writable"), [self canWriteCaptureGain]},
         {QStringLiteral("pending"), gainPending},
         {QStringLiteral("value"), _captureGain.selected.value_or(_captureGain.confirmed.value_or(0))},
         {QStringLiteral("confirmedValue"), _captureGain.confirmed ? QVariant(*_captureGain.confirmed) : QVariant()},
@@ -1798,8 +1794,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         {QStringLiteral("canReconfigure"), canReconfigure},
         {QStringLiteral("liveVideoBitrateLimit"), liveBitrate ? _bitrateMaximumKbps : 0},
         {QStringLiteral("videoSettingsMessage"), feedback},
-        {QStringLiteral("sessionSafety"), _sessionSafety},
-        {QStringLiteral("canRefreshSafety"), !_sessionSafetyReading && !_sessionSafetyEnding},
+        {QStringLiteral("sessionSafety"), [self sessionSafetySnapshot]},
         {QStringLiteral("audioGain"), gain},
         {QStringLiteral("privacyScreen"), privacyAvailable ? QVariant(privacyScreen) : QVariant()},
         {QStringLiteral("privacyScreenMessage"), privacyMessage},
@@ -1845,7 +1840,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _qtControls->onBitrate = [self](int value) { [self requestControlBitrate:value]; };
         _qtControls->onAudioGain = [self](int value) { [self requestControlGain:value]; };
         _qtControls->onSafety = [self](const QString& key, bool enabled) { [self requestSessionSafety:key enabled:enabled]; };
-        _qtControls->onSafetyRefresh = [self] { [self runSessionSafetyAction:QStringLiteral("status")]; };
         _qtControls->onPrivacy = [self](const QString& mode) { [self requestControlPrivacy:mode]; };
         _qtControls->onPrivacyAppearance = [self] { [self openPrivacyAppearance:nil]; };
         _qtControls->onReleaseMouse = [self] { [self dispatchControlAction:AuroraToolbarAction::ReleaseMouse]; };
@@ -2057,7 +2051,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 gain.intValue = _captureGain.selected.value_or(*_captureGain.confirmed);
                 gain.continuous = YES;
                 gain.focusRingType = NSFocusRingTypeNone;
-                gain.enabled = privacy && privacy->live && !_sessionSafetyEnding;
+                gain.enabled = [self canWriteCaptureGain];
                 gain.target = self;
                 gain.action = @selector(changeCaptureGain:);
                 [gain setAccessibilityLabel:@"采集音量（百分比）"];
@@ -2135,33 +2129,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 [body addSubview:control];
                 _sessionSafetySwitches[index] = control;
 
-                auto* choices = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(188, y + 4, 78, 23)
-                    pullsDown:YES] autorelease];
-                choices.controlSize = NSControlSizeSmall;
-                choices.font = [NSFont systemFontOfSize:12];
-                choices.identifier = [control.identifier stringByAppendingString:@":unconfirmed"];
-                [choices addItemsWithTitles:@[@"未确认", @"开启", @"关闭"]];
-                for (NSInteger itemIndex = 1; itemIndex <= 2; ++itemIndex) {
-                    auto* item = [choices itemAtIndex:itemIndex];
-                    item.target = self;
-                    item.action = @selector(chooseSessionSafety:);
-                    item.representedObject = control.identifier;
-                    item.tag = itemIndex == 1;
-                }
-                [choices setAccessibilityLabel:field.stringValue];
-                [body addSubview:choices];
-                _sessionSafetyChoices[index] = choices;
                 y += 31;
             }
-            _sessionSafetyRetry = [NSButton buttonWithTitle:@"重新读取" target:self action:@selector(retrySessionSafety:)];
-            _sessionSafetyRetry.identifier = @"auroraRetrySafetyStatus";
-            _sessionSafetyRetry.bezelStyle = NSBezelStyleInline;
-            _sessionSafetyRetry.font = [NSFont systemFontOfSize:11];
-            _sessionSafetyRetry.frame = NSMakeRect(204, y + 2, 62, 21);
             _sessionSafetyMessage = label(@"", YES);
-            [body addSubview:_sessionSafetyRetry];
             [self updateSessionSafety];
-            if (_sessionSafetyMessage.hidden && _sessionSafetyRetry.hidden)
+            if (_sessionSafetyMessage.hidden)
                 y -= ControlLabelRowHeight;
             break;
         }
@@ -2203,9 +2175,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
     if (_controlPage == 2)
         [self checkCaptureGain];
-    if (_controlPage == 4 && [self canChooseUnconfirmedSafety]) {
-        [self runSessionSafetyAction:QStringLiteral("status")];
-    }
 }
 
 - (void)runControlAction:(NSButton*)button
@@ -2768,13 +2737,27 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)requestControlGain:(int)value
 {
-    if (value < 0 || value > 100 || !_captureGain.confirmed || _captureGain.unsupported ||
-        _sessionSafetyEnding || !privacy || !privacy->live)
-        return;
+    if (value < 0 || value > 100 || ![self canWriteCaptureGain]) return;
     _captureGain.select(value);
     _captureGainPreferencePending = false;
     [self publishControlCenterState];
     [self flushCaptureGain];
+}
+
+- (BOOL)canWriteCaptureGain
+{
+    return _captureGain.confirmed && !_captureGain.unsupported && !_sessionSafetyEnding &&
+        privacy && privacy->live && _sessionSafety.value(QStringLiteral("confirmed")).toBool();
+}
+
+- (void)restoreCaptureGain
+{
+    if (![self canWriteCaptureGain] || !std::exchange(_captureGainPreferencePending, false)) return;
+    const int saved = [_preferences[@"capture-audio-gain"] intValue];
+    if (saved >= 0 && saved <= 100 && saved != *_captureGain.confirmed) {
+        _captureGain.select(saved);
+        [self flushCaptureGain];
+    }
 }
 
 - (void)flushCaptureGain
@@ -2787,6 +2770,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)updateCaptureGainConfirmation
 {
     [self publishControlCenterState];
+    _captureGainSlider.enabled = [self canWriteCaptureGain];
     if (!_captureGainLabel || !_captureGain.confirmed) return;
     const auto applied = *_captureGain.confirmed;
     _captureGainLabel.stringValue = _captureGain.unconfirmed
@@ -2838,12 +2822,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 if (requested && requested == gain)
                     [toolbar saveControlValue:[NSString stringWithFormat:@"%d", *gain] forKey:@"capture-audio-gain"];
             }
-            if (reading && gain && std::exchange(toolbar->_captureGainPreferencePending, false)) {
-                auto* remembered = toolbar->_preferences[@"capture-audio-gain"];
-                const int saved = remembered.intValue;
-                if (saved >= 0 && saved <= 100 && saved != *gain)
-                    toolbar->_captureGain.select(saved);
-            }
+            if (reading && gain) [toolbar restoreCaptureGain];
             if (reading && gain && toolbar->_controlCenter.visible && toolbar->_controlPage == 2 && !qtControlsVisible)
                 [toolbar renderControlCenter];
             else
@@ -3298,29 +3277,26 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         if (sessionIdPattern.match(sessionId).hasMatch())
             _sessionSafetyId = sessionId;
     }
+    const Aurora::StreamSession::SafetyState defaults;
     for (const auto& option : AuroraMacSessionSafety::Options) {
-        _sessionSafety.insert(QLatin1String(option.value), false);
+        _sessionSafety.insert(QLatin1String(option.value), defaults.*option.confirmedValue);
         _sessionSafety.insert(QLatin1String(option.available), false);
         const auto key = QString::fromLatin1(option.name);
         auto* saved = _preferences[key.toNSString()];
         if ([saved isEqualToString:@"on"] || [saved isEqualToString:@"off"])
-            _safetyToRestore.insert(key, [saved isEqualToString:@"on"]);
+            _safetyChanges.insert(key, {bool([saved isEqualToString:@"on"]), false});
     }
     _privacyPreferencePending = _preferences[@"privacy-mode"] != nil;
     _captureGainPreferencePending = _preferences[@"capture-audio-gain"] != nil;
     _sessionSafety.insert(QStringLiteral("busy"), false);
     _sessionSafety.insert(QStringLiteral("confirmed"), false);
     _sessionSafety.insert(QStringLiteral("commandAvailable"), !_sessionSafetyId.isEmpty());
-    _sessionSafety.insert(QStringLiteral("message"), _sessionSafetyId.isEmpty()
-        ? QStringLiteral("当前会话不支持安全设置。") : QString());
 }
 
 - (void)clearSessionSafetyControls
 {
     _sessionSafetySwitches.fill(nil);
-    _sessionSafetyChoices.fill(nil);
     _sessionSafetyMessage = nil;
-    _sessionSafetyRetry = nil;
 }
 
 - (BOOL)sessionSafetyPending
@@ -3328,61 +3304,58 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     return _sessionSafety.value(QStringLiteral("busy")).toBool();
 }
 
-- (BOOL)canChooseUnconfirmedSafety
+- (QVariantMap)sessionSafetySnapshot
 {
-    return !_sessionSafety.value(QStringLiteral("confirmed")).toBool() &&
-        _sessionSafety.value(QStringLiteral("commandAvailable")).toBool();
+    QVariantMap requested;
+    for (const auto& option : AuroraMacSessionSafety::Options) {
+        const auto change = _safetyChanges.constFind(QLatin1String(option.name));
+        if (change != _safetyChanges.cend())
+            requested.insert(QLatin1String(option.value), change->enabled);
+    }
+    auto snapshot = _sessionSafety;
+    snapshot.insert(QStringLiteral("requested"), requested);
+    return snapshot;
 }
 
 - (BOOL)offersNextConnectionMute
 {
     auto* preference = _preferences[@"audio-on-host"];
-    return !_sessionSafety.value(QStringLiteral("muteAvailable")).toBool() &&
-        ![self canChooseUnconfirmedSafety] &&
+    return (_sessionSafety.value(QStringLiteral("capabilitiesKnown")).toBool() ||
+            !_sessionSafety.value(QStringLiteral("commandAvailable")).toBool()) &&
+        !_sessionSafety.value(QStringLiteral("muteAvailable")).toBool() &&
         ([preference isEqual:@"on"] || [preference isEqual:@"off"]);
 }
 
 - (void)updateSessionSafety
 {
     using AuroraMacSessionSafety::Options;
-    if (_qtTitle) _qtTitle->setSessionSafety(_sessionSafety);
+    if (_qtTitle) _qtTitle->setSessionSafety([self sessionSafetySnapshot]);
     [self publishControlCenterState];
+    _captureGainSlider.enabled = [self canWriteCaptureGain];
     if (qtControlsVisible) return;
     if (_controlCenter.visible && _controlPage == 2 && !_captureGainSlider.trackingGain &&
         _audioShowsNextConnectionMute != [self offersNextConnectionMute])
         [self renderControlCenter];
     if (!_sessionSafetyMessage) return;
 
-    const bool busy = [self sessionSafetyPending];
-    const bool direct = [self canChooseUnconfirmedSafety];
-    const bool hadFooter = !_sessionSafetyMessage.hidden || !_sessionSafetyRetry.hidden;
+    const bool hadFooter = !_sessionSafetyMessage.hidden;
     NSArray<NSString*>* help = @[@"远控结束后锁定被控端屏幕。", @"立即静音，主控端仍可听到声音。", @"关闭此项后，被控端若已静音，结束时仍保持静音。"];
-    NSArray<NSString*>* unavailable = @[@"被控端暂不支持结束后锁屏。", @"被控端暂不支持即时静音。", @"被控端暂不支持在远控结束后保持静音。"];
     for (size_t index = 0; index < Options.size(); ++index) {
         auto* control = _sessionSafetySwitches[index];
         const auto& option = Options[index];
-        control.state = _sessionSafety.value(QLatin1String(option.value)).toBool()
-            ? NSControlStateValueOn : NSControlStateValueOff;
-        const bool available = _sessionSafety.value(QLatin1String(option.available)).toBool();
-        control.hidden = direct;
-        control.enabled = !busy && available;
-        control.toolTip = available ? help[index] : unavailable[index];
-        auto* choices = _sessionSafetyChoices[index];
-        choices.hidden = !direct;
-        choices.enabled = direct && !busy;
-        choices.toolTip = help[index];
+        const auto change = _safetyChanges.constFind(QLatin1String(option.name));
+        const bool queued = change != _safetyChanges.cend();
+        const bool enabled = queued ? change->enabled : _sessionSafety.value(QLatin1String(option.value)).toBool();
+        control.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+        control.enabled = !queued && _sessionSafety.value(QLatin1String(option.available)).toBool();
+        control.toolTip = help[index];
     }
-    _sessionSafetyRetry.hidden = !direct;
-    _sessionSafetyRetry.enabled = direct && !busy && !_sessionSafetyReading;
-    auto messageFrame = _sessionSafetyMessage.frame;
-    messageFrame.size.width = direct ? 190 : 258;
-    _sessionSafetyMessage.frame = messageFrame;
+    const auto messageFrame = _sessionSafetyMessage.frame;
     _sessionSafetyMessage.stringValue = _sessionSafety.value(QStringLiteral("message")).toString().toNSString();
     _sessionSafetyMessage.hidden = _sessionSafetyMessage.stringValue.length == 0;
-    const bool hasFooter = !_sessionSafetyMessage.hidden || !_sessionSafetyRetry.hidden;
+    const bool hasFooter = !_sessionSafetyMessage.hidden;
     if (hadFooter != hasFooter) {
         if (auto* scroll = _sessionSafetyMessage.enclosingScrollView) {
-            // Both footer controls start on one label row after the last switch.
             const CGFloat rowsHeight = NSMinY(messageFrame) - 4;
             [self resizeControlPage:scroll contentHeight:rowsHeight + (hasFooter ? ControlLabelRowHeight : 0)];
             [_controlCenter recalculateKeyViewLoop];
@@ -3397,63 +3370,53 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         enabled:sender.state == NSControlStateValueOn];
 }
 
-- (void)chooseSessionSafety:(NSMenuItem*)sender
-{
-    if ([self canChooseUnconfirmedSafety] && sender.enabled)
-        [self requestSessionSafety:QString::fromNSString(sender.representedObject) enabled:sender.tag != 0];
-}
-
-- (void)retrySessionSafety:(NSButton*)sender
-{
-    if (!sender.enabled) return;
-    [self runSessionSafetyAction:QStringLiteral("status")];
-}
-
 - (void)requestSessionSafety:(const QString&)name enabled:(BOOL)enabled
 {
-    using AuroraMacSessionSafety::Options;
-    const bool direct = [self canChooseUnconfirmedSafety];
-    for (const auto& option : Options) {
+    if (_sessionSafetyEnding || !_sessionSafety.value(QStringLiteral("commandAvailable")).toBool() ||
+        _safetyChanges.contains(name)) return;
+    for (const auto& option : AuroraMacSessionSafety::Options) {
         if (name != QLatin1String(option.name)) continue;
-        if (direct || (_sessionSafety.value(QLatin1String(option.available)).toBool() &&
-            _sessionSafety.value(QLatin1String(option.value)).toBool() != (enabled == YES))) {
-            if ([self runSessionSafetyAction:QString::fromLatin1(enabled ? option.enable : option.disable)]) {
-                _safetyToRestore.remove(name);
-                _safetyToRemember.insert(name, enabled);
-            }
+        if (_sessionSafety.value(QLatin1String(option.available)).toBool() &&
+            _sessionSafety.value(QLatin1String(option.value)).toBool() != (enabled == YES)) {
+            _safetyChanges.insert(name, {bool(enabled), true});
+            _sessionSafety.remove(QStringLiteral("message"));
+            if (!_sessionSafetyReadDue)
+                [self sendPendingSafetyChange];
         }
         break;
     }
-    // AppKit toggles the control before invoking its action.
     [self updateSessionSafety];
 }
 
 - (void)checkSessionSafety
 {
-    if (_sessionSafetyReadDue && _sessionSafetyReadDue->hasExpired() &&
-        ([self canChooseUnconfirmedSafety] || !_safetyToRestore.isEmpty()))
+    if (!_sessionSafetyReadDue || !_sessionSafetyReadDue->hasExpired()) return;
+    _sessionSafetyReadDue.reset();
+    if (![self sendPendingSafetyChange] && !_sessionSafety.value(QStringLiteral("confirmed")).toBool())
         [self runSessionSafetyAction:QStringLiteral("status")];
+    [self updateSessionSafety];
 }
 
-- (void)restoreSessionSafety
+- (BOOL)sendPendingSafetyChange
 {
-    if (_safetyToRestore.isEmpty()) return;
-    if (!_safetyRestoreWait.isValid()) _safetyRestoreWait.start();
+    if (!_sessionSafety.value(QStringLiteral("confirmed")).toBool() ||
+        _sessionSafetyReading || [self sessionSafetyPending]) return NO;
     for (const auto& option : AuroraMacSessionSafety::Options) {
         const auto key = QString::fromLatin1(option.name);
-        const auto saved = _safetyToRestore.constFind(key);
-        if (saved == _safetyToRestore.cend()) continue;
-        const bool enabled = saved.value();
-        if (_sessionSafety.value(QLatin1String(option.value)).toBool() == enabled) {
-            _safetyToRestore.remove(key);
-        } else if (_sessionSafety.value(QLatin1String(option.available)).toBool() &&
-                   [self runSessionSafetyAction:QString::fromLatin1(enabled ? option.enable : option.disable)]) {
-            _safetyToRestore.remove(key);
-            return;
+        auto change = _safetyChanges.find(key);
+        if (change == _safetyChanges.end()) continue;
+        if (change->expired()) {
+            if (change->userInitiated)
+                _sessionSafety.insert(QStringLiteral("message"), QStringLiteral("被控端未能应用这项安全设置。"));
+            _safetyChanges.erase(change);
+            continue;
+        }
+        if ([self runSessionSafetyAction:QString::fromLatin1(change->enabled ? option.enable : option.disable)]) {
+            ++change->attempts;
+            return YES;
         }
     }
-    if (_safetyRestoreWait.hasExpired(5000))
-        _safetyToRestore.clear();
+    return NO;
 }
 
 - (BOOL)runSessionSafetyAction:(const QString&)action
@@ -3463,19 +3426,13 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const auto status = QStringLiteral("status");
     const bool reading = action == status;
     if (_sessionSafetyEnding || _sessionSafety.value(busyKey).toBool() || !privacy || !privacy->live ||
-        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty() || (reading && _sessionSafetyReading)) return NO;
+        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty() || _sessionSafetyReading) return NO;
 
     if (reading && !_sessionSafety.value(QStringLiteral("commandAvailable")).toBool()) return NO;
-    if (!reading) _sessionSafetyBackoff.reset();
     _sessionSafetyReadDue.reset();
-    // A background read never disables the controls. A later action
-    // supersedes it, so a stale snapshot cannot overwrite a confirmed change.
     const auto revision = ++_sessionSafetyRevision;
     _sessionSafetyReading = reading;
-    if (!reading) {
-        _sessionSafety.insert(busyKey, true);
-        _sessionSafety.insert(messageKey, QStringLiteral("正在确认被控端安全状态…"));
-    }
+    if (!reading) _sessionSafety.insert(busyKey, true);
     [self updateSessionSafety];
 
     const auto sessionId = _sessionSafetyId;
@@ -3499,45 +3456,44 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             toolbar->_sessionSafetyReading = false;
 
             auto& state = toolbar->_sessionSafety;
-            QString message;
-            const auto confirmed = AuroraMacSessionSafety::confirmedSnapshot(reply);
-            if (!confirmed.isEmpty()) {
-                state = confirmed;
-                state.insert(QStringLiteral("confirmed"), true);
-                state.insert(QStringLiteral("commandAvailable"), true);
-                for (const auto& option : AuroraMacSessionSafety::Options) {
-                    const auto key = QString::fromLatin1(option.name);
-                    const auto requested = toolbar->_safetyToRemember.find(key);
-                    if (requested == toolbar->_safetyToRemember.end()) continue;
-                    if (state.value(QLatin1String(option.value)).toBool() == requested.value()) {
-                        [toolbar saveControlValue:requested.value() ? @"on" : @"off" forKey:key.toNSString()];
-                        toolbar->_safetyToRemember.erase(requested);
-                    } else if (reading) {
-                        toolbar->_safetyToRemember.erase(requested);
-                    }
-                }
-            } else if (reply == "unsupported" && !reading) {
-                message = QStringLiteral("被控端不支持这项设置。");
-            } else {
+            const auto replyState = AuroraMacSessionSafety::confirmedSnapshot(reply);
+            const bool ready = !replyState.isEmpty() && !replyState.value(QStringLiteral("starting")).toBool();
+            const bool unsupported = reply == "unsupported";
+            if (ready || (!replyState.isEmpty() && !state.value(QStringLiteral("capabilitiesKnown")).toBool())) {
+                for (auto entry = replyState.cbegin(); entry != replyState.cend(); ++entry)
+                    state.insert(entry.key(), entry.value());
+            }
+            if (ready) {
+                toolbar->_sessionSafetyBackoff.reset();
+                state.insert(QStringLiteral("capabilitiesKnown"), true);
+            }
+            if (reading && unsupported) {
+                state.insert(QStringLiteral("commandAvailable"), false);
                 for (const auto& option : AuroraMacSessionSafety::Options)
                     state.insert(QLatin1String(option.available), false);
-                state.insert(QStringLiteral("confirmed"), false);
-                if (reply == "unsupported") {
-                    state.insert(QStringLiteral("commandAvailable"), false);
-                    message = QStringLiteral("被控端不支持此会话安全设置。");
-                }
-                else if (reply == "pending" && !reading) message = QStringLiteral("被控端仍在处理，设置结果尚未确认。");
-                else if (reply == "rejected") message = QStringLiteral("被控端拒绝了安全设置请求。");
-                else if (reply == "failed") message = QStringLiteral("被控端未能应用安全设置。");
-                else if (reply == "unavailable") message = QStringLiteral("被控端暂未确认当前会话。");
-                else message = QStringLiteral("未收到被控端的安全状态。");
             }
+            const bool available = state.value(QStringLiteral("commandAvailable")).toBool();
+            state.insert(QStringLiteral("confirmed"), ready);
             state.insert(busyKey, false);
-            state.insert(messageKey, message);
-            if (!confirmed.isEmpty()) [toolbar restoreSessionSafety];
-            // Queue a read after an uncertain response, including after setting changes.
-            if (![toolbar sessionSafetyPending] && state.value(QStringLiteral("commandAvailable")).toBool() &&
-                ([toolbar canChooseUnconfirmedSafety] || !toolbar->_safetyToRestore.isEmpty()))
+            for (const auto& option : AuroraMacSessionSafety::Options) {
+                const auto key = QString::fromLatin1(option.name);
+                auto change = toolbar->_safetyChanges.find(key);
+                if (change == toolbar->_safetyChanges.end()) continue;
+                const bool applied = ready && state.value(QLatin1String(option.value)).toBool() == change->enabled;
+                const bool rejected = !reading && action == QLatin1String(change->enabled ? option.enable : option.disable) &&
+                    (unsupported || reply == "rejected");
+                const bool failed = !available || rejected || change->expired() || (ready &&
+                    (!state.value(QLatin1String(option.available)).toBool() ||
+                     change->attempts >= Aurora::StreamSession::SafetyChange::MaxAttempts));
+                if (applied && change->userInitiated)
+                    [toolbar saveControlValue:change->enabled ? @"on" : @"off" forKey:key.toNSString()];
+                else if (failed && change->userInitiated)
+                    state.insert(messageKey, QStringLiteral("被控端未能应用这项安全设置。"));
+                if (applied || failed)
+                    toolbar->_safetyChanges.erase(change);
+            }
+            if (ready) [toolbar restoreCaptureGain];
+            if (available && (!ready || !toolbar->_safetyChanges.isEmpty()))
                 toolbar->_sessionSafetyReadDue.emplace(toolbar->_sessionSafetyBackoff.nextDelayMs());
             else
                 toolbar->_sessionSafetyBackoff.reset();
@@ -3668,9 +3624,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 }
 @end
 
-static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarController* controller)
+static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarController* controller, bool preserveWindowFrame)
 {
-    // AppKit owns the traffic lights and titlebar. Preserve the content geometry.
+    // AppKit owns the traffic lights and titlebar.
+    const NSRect frame = native.frame;
     const NSSize contentSize = native.contentView.bounds.size;
     native.titleVisibility = NSWindowTitleHidden;
     native.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
@@ -3690,7 +3647,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [toolbar release];
     [controller reserveQtTitleBar];
 
-    if (!NSEqualSizes(native.contentView.bounds.size, contentSize)) {
+    if (preserveWindowFrame) {
+        [native setFrame:frame display:NO];
+    } else if (!NSEqualSizes(native.contentView.bounds.size, contentSize)) {
         [native setContentSize:contentSize];
     }
     NSSize minimum = native.contentMinSize;
@@ -3717,8 +3676,20 @@ void setAuroraConnectionToolbarFailed(NSWindow* window, bool failed)
     if (controller) [controller updateConnectionResult:failed];
 }
 
+void clearAuroraSessionToolbar(SDL_Window* window)
+{
+    NSWindow* native = nativeWindow(window);
+    if (!native) return;
+    auto* controller = auroraToolbar(native);
+    [controller destroyQtTitleBarRemovingSpacer:YES];
+    native.toolbar.delegate = nil;
+    native.toolbar = nil;
+    objc_setAssociatedObject(native, &ControllerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, bool connectionPoor,
-                                 const std::shared_ptr<AuroraSessionPrivacy>& privacy, int videoWidth, int videoHeight)
+                                 const std::shared_ptr<AuroraSessionPrivacy>& privacy, int videoWidth, int videoHeight,
+                                 bool preserveWindowFrame)
 {
     if (![NSThread isMainThread] || !window) return false;
     NSWindow* native = nativeWindow(window);
@@ -3743,11 +3714,11 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
         [controller release];
         [controller updateConnectionQuality:connectionPoor];
 
-        // The playback window is created after the paired stream starts.
-        // Start the first reads here. Safety can retry once the host has sent video.
+        // Prefetch host state so opening a control page doesn't start the first read.
         [controller requestPrivacy:AuroraPrivacyOperation::Status];
         [controller runSessionSafetyAction:QStringLiteral("status")];
         [controller checkCaptureGain];
+        [controller requestBitrate:AuroraBitrate::Request{}];
     }
 
     [controller setVideoWidth:videoWidth height:videoHeight fullscreen:fullscreen];
@@ -3761,7 +3732,7 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
         return true;
     }
 
-    installSessionToolbar(native, controller);
+    installSessionToolbar(native, controller, preserveWindowFrame);
     return true;
 }
 

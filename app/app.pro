@@ -398,12 +398,12 @@ macx {
     message(VideoToolbox renderer selected)
 
     contains(DEFINES, AURORA_STREAM_RUNTIME) {
-        SOURCES += cli/aurora-mac-stream.mm \
+        SOURCES += cli/aurora-mac-stream.mm cli/aurora-mac-window.mm \
                    streaming/aurora-session-toolbar.mm streaming/aurora-session-privacy.cpp
         HEADERS += qt-session/AuroraConnectionView.h qt-session/AuroraMacControlsView.h \
                    qt-session/AuroraMacTitleBarView.h qt-session/AuroraMacPrivacyAppearanceView.h
         RESOURCES += qt-session/connection-stage.qrc
-        HEADERS += streaming/aurora-session-toolbar.h streaming/aurora-session-privacy.h \
+        HEADERS += cli/aurora-mac-window.h streaming/aurora-session-toolbar.h streaming/aurora-session-privacy.h \
                    streaming/aurora-session-toolbar-layout.h
         LIBS += -framework CoreFoundation -framework QuartzCore
     }

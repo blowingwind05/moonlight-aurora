@@ -40,7 +40,7 @@ public:
     Q_INVOKABLE void exec(QWindow* qtWindow);
 
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
-    void execAurora(const QRect& screenGeometry);
+    void execAurora(SDL_Window* playbackWindow);
     void cancelAuroraConnection();
 #endif
 
@@ -74,6 +74,9 @@ public:
 #endif
 
 signals:
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+    void auroraVideoReady();
+#endif
     void stageStarting(QString stage);
 
     void stageFailed(QString stage, int errorCode, QString failingPorts);
@@ -194,7 +197,6 @@ private:
     void updateAuroraDisplayCallbacks();
     std::shared_ptr<AuroraSessionPrivacy> m_AuroraPrivacy;
     SDL_atomic_t m_AuroraConnectionPoor{};
-    QRect m_AuroraScreenGeometry;
     bool m_AuroraNativeLaunch = false;
     bool m_AuroraConnectionCancelled = false;
 #endif

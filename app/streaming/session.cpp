@@ -1274,20 +1274,6 @@ void Session::getWindowDimensions(int& x, int& y,
         displayIndex = SDL_GetWindowDisplayIndex(m_Window);
         SDL_assert(displayIndex >= 0);
     }
-#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
-    else if (m_AuroraNativeLaunch) {
-        if (m_AuroraScreenGeometry.isValid()) {
-            for (int i = 0; i < SDL_GetNumVideoDisplays(); i++) {
-                SDL_Rect bounds;
-                if (SDL_GetDisplayBounds(i, &bounds) == 0 &&
-                    bounds.x == m_AuroraScreenGeometry.x() && bounds.y == m_AuroraScreenGeometry.y()) {
-                    displayIndex = i;
-                    break;
-                }
-            }
-        }
-    }
-#endif
     // Create our window on the same display that Qt's UI
     // was being displayed on.
     else {
@@ -1844,10 +1830,10 @@ void Session::exec(QWindow* qtWindow)
 }
 
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
-void Session::execAurora(const QRect& screenGeometry)
+void Session::execAurora(SDL_Window* playbackWindow)
 {
     m_AuroraNativeLaunch = true;
-    m_AuroraScreenGeometry = screenGeometry;
+    m_Window = playbackWindow;
     exec(nullptr);
 }
 
@@ -2005,7 +1991,7 @@ void Session::execInternal()
     std::string windowName = QString(m_Computer->name + " - Moonlight").toStdString();
 #endif
 
-    if (!isEmbedded) {
+    if (!isEmbedded && !m_Window) {
         m_Window = SDL_CreateWindow(windowName.c_str(),
                                     x,
                                     y,
@@ -2091,7 +2077,8 @@ void Session::execInternal()
     }
 
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
-    const bool hasWindowedToolbar = !m_IsFullScreen &&
+    bool waitingForAuroraVideo = m_AuroraNativeLaunch;
+    const bool hasWindowedToolbar = !waitingForAuroraVideo && !m_IsFullScreen &&
         installAuroraSessionToolbar(m_Window, m_Computer->name, SDL_AtomicGet(&m_AuroraConnectionPoor) != 0,
                                     m_AuroraPrivacy, m_ActiveVideoWidth, m_ActiveVideoHeight);
 #endif
@@ -2121,8 +2108,12 @@ void Session::execInternal()
     // for if/when we enter full-screen mode.
     updateOptimalWindowDisplayMode();
 
-    // Enter full screen if requested
-    if (m_IsFullScreen) {
+    // Keep the connection stage windowed until video is ready.
+    if (m_IsFullScreen
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+        && !waitingForAuroraVideo
+#endif
+    ) {
         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
 
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
@@ -2164,7 +2155,7 @@ void Session::execInternal()
     else {
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
         // The windowed toolbar lets a click in the video activate capture.
-        needsPostDecoderCreationCapture = !hasWindowedToolbar;
+        needsPostDecoderCreationCapture = !waitingForAuroraVideo && !hasWindowedToolbar;
 #else
         // Embedded desktop mode can start with an unlocked pointer.
         needsPostDecoderCreationCapture = !isEmbedded || m_Preferences->absoluteMouseMode;
@@ -2236,9 +2227,36 @@ void Session::execInternal()
     Aurora::DisplayControlReader displayControl;
 #endif
 #endif
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+    if (waitingForAuroraVideo) {
+        // This SDL window was already shown by the connection stage.
+        // Start the decoder explicitly, independent of old show/resize events.
+        flushWindowEvents();
+        SDL_Event reset {};
+        reset.type = SDL_RENDER_DEVICE_RESET;
+        SDL_PushEvent(&reset);
+    }
+#endif
     SDL_Event event;
     for (;;) {
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+        if (waitingForAuroraVideo) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+            if (m_AuroraConnectionCancelled) {
+                m_UnexpectedTermination = true;
+                goto DispatchDeferredCleanup;
+            }
+            if (m_VideoDecoder && m_VideoDecoder->hasAuroraReadyFrame()) {
+                waitingForAuroraVideo = false;
+                emit auroraVideoReady();
+                if (m_IsFullScreen)
+                    SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+                const bool installed = installAuroraSessionToolbar(m_Window, m_Computer->name,
+                    SDL_AtomicGet(&m_AuroraConnectionPoor) != 0, m_AuroraPrivacy, m_ActiveVideoWidth, m_ActiveVideoHeight, true);
+                if (m_IsFullScreen || !installed)
+                    m_InputHandler->setCaptureActive(true);
+            }
+        }
         const bool qtChromeVisible = serviceAuroraQtChrome(m_Window);
         if (routeSwitchInput.fd >= 0 && poll(&routeSwitchInput, 1, 0) > 0) {
             if (routeSwitchInput.revents & (POLLERR | POLLNVAL)) {
@@ -2341,7 +2359,7 @@ void Session::execInternal()
         if (m_AuroraDisplayBarrier.pending()) eventTimeout = 16;
 #endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
-        if (qtChromeVisible || m_WaitingForMacFullscreenDecoder) eventTimeout = 16;
+        if (waitingForAuroraVideo || qtChromeVisible || m_WaitingForMacFullscreenDecoder) eventTimeout = 16;
 #endif
         if (waitForEvent && !SDL_WaitEventTimeout(&event, eventTimeout)) {
             presence.runCallbacks();
@@ -2361,6 +2379,15 @@ void Session::execInternal()
             SDL_Delay(10);
 #endif
             presence.runCallbacks();
+            continue;
+        }
+#endif
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+        if (waitingForAuroraVideo &&
+            ((event.type >= SDL_KEYDOWN && event.type <= SDL_MOUSEWHEEL) ||
+             (event.type >= SDL_JOYAXISMOTION && event.type <= SDL_FINGERMOTION))) {
+            if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE)
+                cancelAuroraConnection();
             continue;
         }
 #endif
@@ -2468,9 +2495,11 @@ void Session::execInternal()
 
         case SDL_WINDOWEVENT:
 #if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
-            if (isEmbedded && event.window.windowID != SDL_GetWindowID(m_Window)) {
+            if (isEmbedded && event.window.windowID != SDL_GetWindowID(m_Window))
                 break;
-            }
+#elif defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+            if (m_AuroraNativeLaunch && event.window.windowID != SDL_GetWindowID(m_Window))
+                break;
 #endif
             // Early handling of some events
             switch (event.window.event) {
@@ -2678,8 +2707,10 @@ void Session::execInternal()
             SDL_AtomicUnlock(&m_DecoderLock);
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
             updateAuroraDisplayCallbacks();
-            installAuroraSessionToolbar(m_Window, m_Computer->name,
-                                        SDL_AtomicGet(&m_AuroraConnectionPoor) != 0, m_AuroraPrivacy, m_ActiveVideoWidth, m_ActiveVideoHeight);
+            if (!waitingForAuroraVideo) {
+                installAuroraSessionToolbar(m_Window, m_Computer->name,
+                    SDL_AtomicGet(&m_AuroraConnectionPoor) != 0, m_AuroraPrivacy, m_ActiveVideoWidth, m_ActiveVideoHeight);
+            }
 #endif
             break;
 
@@ -2829,12 +2860,19 @@ DispatchDeferredCleanup:
     // the renderer may want to interact with the window
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
     closeAuroraFullscreenControls(m_Window);
+    if (m_AuroraNativeLaunch && !waitingForAuroraVideo) {
+        if (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN)
+            SDL_SetWindowFullscreen(m_Window, 0);
+        clearAuroraSessionToolbar(m_Window);
+    }
 #endif
 #if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
     if (isEmbedded) {
         embedded.destroyWindow(m_Window);
     }
     else
+#elif defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+    if (!m_AuroraNativeLaunch)
 #endif
     {
         SDL_DestroyWindow(m_Window);

@@ -452,6 +452,10 @@ ReadbackRetry:
     }
 
     SDL_RenderPresent(m_Renderer);
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+    if (!hasAuroraReadyFrame())
+        confirmAuroraReadyFrame();
+#endif
 #if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
     AuroraEmbeddedSession::current().noteFrameSubmitted();
 #endif

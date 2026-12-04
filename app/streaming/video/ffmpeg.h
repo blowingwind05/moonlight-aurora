@@ -28,6 +28,9 @@ public:
 #ifdef AURORA_STREAM_RUNTIME
     bool canConfirmAuroraPresentation() const override;
     bool lastAuroraPresentedFrame(uint32_t& frame) override;
+#ifdef Q_OS_DARWIN
+    bool hasAuroraReadyFrame() const override;
+#endif
 #endif
     virtual void setHdrMode(bool enabled) override;
     virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;

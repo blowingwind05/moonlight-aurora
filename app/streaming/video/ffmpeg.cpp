@@ -1767,4 +1767,10 @@ bool FFmpegVideoDecoder::lastAuroraPresentedFrame(uint32_t& frame)
 {
     return canConfirmAuroraPresentation() && m_FrontendRenderer->lastAuroraPresentedFrame(frame);
 }
+#ifdef Q_OS_DARWIN
+bool FFmpegVideoDecoder::hasAuroraReadyFrame() const
+{
+    return m_FrontendRenderer && m_FrontendRenderer->hasAuroraReadyFrame();
+}
+#endif
 #endif

@@ -80,6 +80,9 @@ public:
 #ifdef AURORA_STREAM_RUNTIME
     virtual bool canConfirmAuroraPresentation() const { return false; }
     virtual bool lastAuroraPresentedFrame(uint32_t&) { return false; }
+#ifdef Q_OS_DARWIN
+    virtual bool hasAuroraReadyFrame() const { return false; }
+#endif
 #endif
     virtual void setHdrMode(bool enabled) = 0;
     // Fullscreen is queried before the transition to decide whether the decoder can stay attached.

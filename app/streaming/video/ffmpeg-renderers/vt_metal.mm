@@ -526,6 +526,10 @@ public:
 
         // Wait for the command buffer to complete and free our CVMetalTextureCache references
         [commandBuffer waitUntilCompleted];
+#ifdef AURORA_STREAM_RUNTIME
+        if (!hasAuroraReadyFrame() && commandBuffer.status == MTLCommandBufferStatusCompleted)
+            confirmAuroraReadyFrame();
+#endif
 
         [m_NextDrawable release];
         m_NextDrawable = nullptr;

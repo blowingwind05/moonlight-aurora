@@ -21,7 +21,8 @@ enum class AuroraToolbarAction : Sint32 {
 };
 
 bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, bool connectionPoor,
-                                 const std::shared_ptr<AuroraSessionPrivacy>& privacy, int videoWidth, int videoHeight);
+                                 const std::shared_ptr<AuroraSessionPrivacy>& privacy, int videoWidth, int videoHeight,
+                                 bool preserveWindowFrame = false);
 bool serviceAuroraQtChrome(SDL_Window* window);
 bool auroraRouteLocalSessionKey(SDL_Window* window, const SDL_KeyboardEvent& key, bool captureActive);
 bool auroraPrivacyEditorOwnsInput();
@@ -32,6 +33,7 @@ void prepareAuroraSessionToolbarForFullscreenChange(SDL_Window* window);
 void finishAuroraSessionToolbarFullscreenChange(SDL_Window* window, bool accepted);
 void syncAuroraSessionFullscreenChrome(SDL_Window* window);
 void closeAuroraFullscreenControls(SDL_Window* window);
+void clearAuroraSessionToolbar(SDL_Window* window);
 void setAuroraSessionToolbarConnectionQuality(SDL_Window* window, bool poor);
 void confirmAuroraSessionInputSetting(SDL_Window* window, AuroraToolbarAction action, bool enabled);
 bool auroraSessionCaptureGainPending(SDL_Window* window);

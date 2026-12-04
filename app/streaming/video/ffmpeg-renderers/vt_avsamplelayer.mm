@@ -261,6 +261,16 @@ public:
     }
 
     // Caller frees frame after we return
+#ifdef AURORA_STREAM_RUNTIME
+    bool hasAuroraReadyFrame() const override
+    {
+        if (@available(macOS 14.4, *)) {
+            return m_DisplayLayer.readyForDisplay;
+        }
+        return IFFmpegRenderer::hasAuroraReadyFrame();
+    }
+#endif
+
     virtual void renderFrame(AVFrame* frame) override
     { @autoreleasepool {
         OSStatus status;
@@ -371,6 +381,10 @@ public:
         }
 
         [m_DisplayLayer enqueueSampleBuffer:sampleBuffer];
+#ifdef AURORA_STREAM_RUNTIME
+        if (!IFFmpegRenderer::hasAuroraReadyFrame())
+            confirmAuroraReadyFrame();
+#endif
 
         CFRelease(sampleBuffer);
     }}
