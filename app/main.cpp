@@ -404,7 +404,7 @@ static int runAuroraPairedCommand(int argc, char** argv)
     }
     if ((displays && argc != 5 && argc != 6) || (!bitrate && !appearance && !displays && !safety && argc != 5)) {
         fprintf(stderr, "Usage: AuroraStream --aurora-runtime %s <ip:port> <host-uuid> <%s>\n",
-            command, displays ? "list|create|select <id>|remove <id>" :
+            command, displays ? "list|create [request-id]|select <id>|remove <id>" :
             probe ? "sample|access" : privacy ? "status|on|off|display-off" : "restart|shutdown");
         return 2;
     }
@@ -427,7 +427,7 @@ static int runAuroraPairedCommand(int argc, char** argv)
     const auto displayId = displays && args.size() == 6 ? args[5] : QString();
     static const QRegularExpression displayIdPattern(QStringLiteral(R"(\A[1-9][0-9]{0,9}\z)"));
     const bool validDisplay = displays && ((args.size() == 5 && (action == "list" || action == "create")) ||
-        (args.size() == 6 && (action == "select" || action == "remove") &&
+        (args.size() == 6 && (action == "create" || action == "select" || action == "remove") &&
          displayIdPattern.match(displayId).hasMatch() && displayId.toUInt() > 0));
     const bool probeAccess = probe && action == "access";
     const auto endpoint = QRegularExpression(QStringLiteral(

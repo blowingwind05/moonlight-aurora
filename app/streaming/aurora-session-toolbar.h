@@ -23,7 +23,8 @@ enum class AuroraToolbarAction : Sint32 {
 bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, bool connectionPoor,
                                  const std::shared_ptr<AuroraSessionPrivacy>& privacy, int videoWidth, int videoHeight,
                                  bool preserveWindowFrame = false);
-bool serviceAuroraQtChrome(SDL_Window* window);
+// Returns the time the SDL loop may wait until the next chrome or background control tick.
+int serviceAuroraQtChrome(SDL_Window* window, int idleWaitMs = 1000);
 bool auroraRouteLocalSessionKey(SDL_Window* window, const SDL_KeyboardEvent& key, bool captureActive);
 bool auroraPrivacyEditorOwnsInput();
 bool auroraRoutePrivacyEditorMouseButton(SDL_Window* window, const SDL_MouseButtonEvent& button);

@@ -25,8 +25,8 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
 #include <SDL_syswm.h>
-#include <QThread>
 #include <QThreadPool>
+#include <QUuid>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -949,6 +949,9 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     QVariantMap _sessionSafety;
     Aurora::StreamSession::SafetyReadBackoff _sessionSafetyBackoff;
     std::optional<QDeadlineTimer> _sessionSafetyReadDue;
+    Aurora::StreamSession::SafetyReadBackoff _privacyStatusBackoff;
+    std::optional<QDeadlineTimer> _privacyStatusDue;
+    bool _privacyDisplayOffConfirmed;
     QMap<QString, Aurora::StreamSession::SafetyChange> _safetyChanges;
     bool _privacyPreferencePending;
     bool _captureGainPreferencePending;
@@ -1020,6 +1023,9 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)syncFullscreenChrome;
 - (void)updateConnectionQuality:(BOOL)poor;
 - (void)requestPrivacy:(AuroraPrivacyOperation)operation;
+- (void)checkPrivacyStatus;
+- (BOOL)privacyQueryPending;
+- (int)privacyStatusWaitWithLimit:(int)limit;
 - (void)updatePrivacyMenu;
 - (void)configureSessionSafety;
 - (void)clearSessionSafetyControls;
@@ -1060,6 +1066,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)checkDisplays;
 - (BOOL)privacyDisplayRefreshPending;
 - (BOOL)displaySwitchPending;
+- (BOOL)displayQueryPending;
 - (void)finishDisplaySwitch:(const QString&)message uncertain:(BOOL)uncertain;
 - (void)requestDisplay:(const QString&)operation id:(const QString&)id;
 - (void)showDisplaysFrom:(const QRectF&)rect;
@@ -1757,6 +1764,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             privacyMessage = QStringLiteral("正在确认隐私保护…");
         else if (privacy->changeRejected)
             privacyMessage = QStringLiteral("被控端未确认所选模式");
+        else if (!privacyScreen.contains(QStringLiteral("mode")))
+            privacyMessage = QStringLiteral("隐私保护状态暂未确认，正在重试。");
     }
     const bool gainAvailable = _captureGain.confirmed.has_value() && !_captureGain.unsupported;
     const bool gainPending = !_captureGain.unsupported &&
@@ -3120,6 +3129,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     return _displaySwitch.active();
 }
 
+- (BOOL)displayQueryPending
+{
+    return _displayProbePending;
+}
+
 - (void)finishDisplaySwitch:(const QString&)message uncertain:(BOOL)uncertain
 {
     _displaySwitch.clear();
@@ -3167,8 +3181,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     const bool reading = operation == QLatin1String("list");
     const bool selecting = operation == QLatin1String("select");
-    if (!privacy || !privacy->live || privacy->target.program.isEmpty() || !_qtTitle ||
-        _displayProbePending || (privacy->displayBusy && !(reading && _displaySwitch.active()))) return;
+    const bool switching = _displaySwitch.active();
+    const bool backgroundRead = reading && (switching || _privacyDisplayRefresh.pending());
+    if (!privacy || !privacy->live || privacy->target.program.isEmpty() || (!_qtTitle && !backgroundRead) ||
+        _displayProbePending || (privacy->displayBusy && !(reading && switching))) return;
+    auto* chrome = _qtTitle ? _qtTitle->rootObject() : nullptr;
     if (selecting && (!_displayState.value(QStringLiteral("canSelect")).toBool() ||
         id == _displayState.value(QStringLiteral("activeDisplayId")).toString())) return;
     if (selecting) {
@@ -3181,35 +3198,42 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
     if (!reading && (privacy->busy || (privacy->state != AuroraPrivacyState::Off &&
                                       privacy->state != AuroraPrivacyState::Unsupported))) {
-        _qtTitle->rootObject()->setProperty("displayActionError", QStringLiteral("暂时无法更改显示器，请确认隐私保护已关闭。"));
+        if (chrome)
+            chrome->setProperty("displayActionError", QStringLiteral("暂时无法更改显示器，请确认隐私保护已关闭。"));
         [self requestPrivacy:AuroraPrivacyOperation::Status];
         return;
     }
 
-    auto* chrome = _qtTitle->rootObject();
     if (selecting) {
         if (!privacy->pauseDisplayInput || !privacy->presentDisplayAfter || !privacy->releaseDisplayInput ||
             !privacy->pauseDisplayInput()) {
-            chrome->setProperty("displayActionError", QStringLiteral("当前串流无法切换显示器。"));
+            if (chrome)
+                chrome->setProperty("displayActionError", QStringLiteral("当前串流无法切换显示器。"));
             return;
         }
         _displaySwitch.begin(id);
-        chrome->setProperty("switchingDisplayId", id);
+        if (chrome)
+            chrome->setProperty("switchingDisplayId", id);
     }
     _displayProbePending = YES;
     _lastDisplayProbe.start();
     if (reading && !_displaySwitch.active())
         ++_displayProbeCount;
     privacy->displayBusy = !reading || _displaySwitch.active();
-    chrome->setProperty("displayRequestBusy", privacy->displayBusy);
-    chrome->setProperty("creatingDisplay", operation == QLatin1String("create"));
-    chrome->setProperty("displayActionError", QString());
+    const bool creating = operation == QLatin1String("create");
+    if (chrome) {
+        chrome->setProperty("displayRequestBusy", privacy->displayBusy);
+        chrome->setProperty("creatingDisplay", creating);
+        chrome->setProperty("displayActionError", QString());
+    }
     const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
     const auto windowId = streamWindowId;
-    QThreadPool::globalInstance()->start([weak, windowId, operation, id]() {
+    const auto token = creating ? QUuid::createUuid().data1 : 0;
+    const auto argument = creating ? QString::number(token ? token : 1) : id;
+    QThreadPool::globalInstance()->start([weak, windowId, operation, argument]() {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        const auto response = runAuroraDisplayCommand(session->target, operation, id, session->live);
+        const auto response = runAuroraDisplayCommand(session->target, operation, argument, session->live);
         auto snapshot = AuroraDisplayControls::snapshot(response);
         const bool unsupported = response == "unsupported";
         if (!session->live) return;
@@ -3222,23 +3246,22 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             if (!toolbar || toolbar->privacy != current) return;
             toolbar->_displayProbePending = NO;
             current->displayBusy = toolbar->_displaySwitch.active();
-            if (!toolbar->_qtTitle) {
-                if (current->displayBusy)
-                    [toolbar finishDisplaySwitch:QString() uncertain:YES];
-                return;
-            }
             if (operation == QLatin1String("list"))
                 toolbar->_displayUnsupported = unsupported;
-            auto* chrome = toolbar->_qtTitle->rootObject();
-            chrome->setProperty("displayRequestBusy", current->displayBusy);
-            chrome->setProperty("creatingDisplay", false);
+            // The active switch and its presentation acknowledgment outlive the Qt title view.
+            auto* chrome = toolbar->_qtTitle ? toolbar->_qtTitle->rootObject() : nullptr;
+            if (chrome) {
+                chrome->setProperty("displayRequestBusy", current->displayBusy);
+                chrome->setProperty("creatingDisplay", false);
+            }
             if (!snapshot.isEmpty()) {
                 auto visibleSnapshot = snapshot;
                 toolbar->_privacyDisplayRefresh.observe(visibleSnapshot);
                 if (!current->pauseDisplayInput || !current->presentDisplayAfter || !current->releaseDisplayInput)
                     visibleSnapshot.insert(QStringLiteral("canSelect"), false);
                 toolbar->_displayState = visibleSnapshot;
-                chrome->setProperty("displaySnapshot", visibleSnapshot);
+                if (chrome)
+                    chrome->setProperty("displaySnapshot", visibleSnapshot);
             }
             if (current->displayBusy) {
                 using Progress = AuroraDisplayControls::SwitchProgress;
@@ -3262,7 +3285,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             }
             if (operation != QLatin1String("list") && snapshot.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
                 if (snapshot.isEmpty()) [toolbar requestDisplay:QStringLiteral("list") id:QString()];
-                chrome->setProperty("displayActionError", QStringLiteral("被控端未确认显示器变更。"));
+                if (chrome)
+                    chrome->setProperty("displayActionError", QStringLiteral("被控端未确认显示器变更。"));
             }
         });
         CFRunLoopWakeUp(mainLoop);
@@ -3510,13 +3534,34 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_controlCenter.visible && _controlPage == 4 && !qtControlsVisible) [self renderControlCenter];
 }
 
+- (void)checkPrivacyStatus
+{
+    if (!_privacyStatusDue || !_privacyStatusDue->hasExpired() || !privacy || !privacy->live ||
+        privacy->busy || privacy->displayBusy) return;
+    [self requestPrivacy:AuroraPrivacyOperation::Status];
+}
+
+- (BOOL)privacyQueryPending
+{
+    return privacy && privacy->live && privacy->busy;
+}
+
+- (int)privacyStatusWaitWithLimit:(int)limit
+{
+    if (!_privacyStatusDue || !privacy || !privacy->live || privacy->busy || privacy->displayBusy)
+        return limit;
+    return static_cast<int>(std::clamp<qint64>(_privacyStatusDue->remainingTime(), 1, limit));
+}
+
 - (void)requestPrivacy:(AuroraPrivacyOperation)operation
 {
     if (!privacy || !privacy->live || privacy->target.program.isEmpty() || privacy->busy || privacy->displayBusy) {
         return;
     }
+    _privacyStatusDue.reset();
     privacy->busy = true;
-    privacy->changeRejected = false;
+    if (operation != AuroraPrivacyOperation::Status)
+        privacy->changeRejected = false;
     [self updatePrivacyMenu];
 
     const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
@@ -3526,11 +3571,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         if (!session || !session->live) {
             return;
         }
-        auto result = runAuroraPrivacyCommand(session->target, operation, session->live);
-        if (operation == AuroraPrivacyOperation::Status && result == AuroraPrivacyState::Unavailable && session->live) {
-            QThread::msleep(350);
-            result = runAuroraPrivacyCommand(session->target, operation, session->live);
-        }
+        const auto result = runAuroraPrivacyCommand(session->target, operation, session->live);
         if (!session->live) {
             return;
         }
@@ -3540,27 +3581,36 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             if (!current || !current->live) {
                 return;
             }
-            const bool wasDisplayOff = current->state == AuroraPrivacyState::DisplayOff;
             current->busy = false;
             current->state = result;
             const auto choice = std::find_if(PrivacyChoices.begin(), PrivacyChoices.end(),
                 [operation](const PrivacyChoice& option) { return option.operation == operation; });
-            current->changeRejected = choice != PrivacyChoices.end() && result != choice->state;
+            if (choice != PrivacyChoices.end())
+                current->changeRejected = result != choice->state;
             AuroraSessionToolbarController* toolbar = auroraToolbar(nativeWindow(SDL_GetWindowFromID(windowId)));
             if (toolbar && toolbar->privacy == current) {
                 const bool validMode = result == AuroraPrivacyState::On || result == AuroraPrivacyState::Off ||
                                        result == AuroraPrivacyState::DisplayOff;
+                if (validMode || result == AuroraPrivacyState::Unsupported) {
+                    toolbar->_privacyStatusBackoff.reset();
+                } else {
+                    toolbar->_privacyStatusDue.emplace(toolbar->_privacyStatusBackoff.nextDelayMs(), Qt::PreciseTimer);
+                }
+                if (result == AuroraPrivacyState::Unsupported)
+                    toolbar->_privacyPreferencePending = false;
                 if (validMode && choice != PrivacyChoices.end() && choice->state == result) {
                     [toolbar saveControlValue:choice->preference forKey:@"privacy-mode"];
                 }
                 const bool displayOff = result == AuroraPrivacyState::DisplayOff;
-                if (validMode && wasDisplayOff != displayOff) {
+                if (validMode && toolbar->_privacyDisplayOffConfirmed != displayOff) {
+                    toolbar->_privacyDisplayOffConfirmed = displayOff;
                     toolbar->_privacyDisplayRefresh.begin(toolbar->_displayState.value(QStringLiteral("activeDisplayId")).toString(),
                                                           displayOff);
                     [toolbar checkDisplays];
                 }
                 [toolbar updatePrivacyMenu];
-                if (validMode && std::exchange(toolbar->_privacyPreferencePending, false)) {
+                if (operation == AuroraPrivacyOperation::Status && validMode &&
+                    std::exchange(toolbar->_privacyPreferencePending, false)) {
                     auto* saved = toolbar->_preferences[@"privacy-mode"];
                     for (const auto& option : PrivacyChoices) {
                         if ([saved isEqualToString:option.preference] && result != option.state) {
@@ -3592,10 +3642,13 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     for (const auto& choice : PrivacyChoices) {
         if (mode != QString::fromNSString(choice.preference)) continue;
         _privacyPreferencePending = false;
-        if (choice.state != privacy->state)
+        if (choice.state != privacy->state) {
             [self requestPrivacy:choice.operation];
-        else
+        } else {
+            privacy->changeRejected = false;
             [self saveControlValue:choice.preference forKey:@"privacy-mode"];
+            [self updatePrivacyMenu];
+        }
         return;
     }
 }
@@ -3736,27 +3789,31 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
     return true;
 }
 
-bool serviceAuroraQtChrome(SDL_Window* window)
+int serviceAuroraQtChrome(SDL_Window* window, int idleWaitMs)
 {
     auto* toolbar = auroraToolbar(nativeWindow(window));
     [toolbar checkSessionSafety];
+    [toolbar checkPrivacyStatus];
     [toolbar retryCaptureGainIfDue];
-    const bool switching = [toolbar displaySwitchPending];
-    const bool refreshingDisplay = [toolbar privacyDisplayRefreshPending];
-    if (!qtTitleVisible && !qtControlsVisible && !qtAppearanceVisible && !switching &&
-        ![toolbar sessionSafetyPending] && ![toolbar captureGainPending] && !refreshingDisplay) return false;
-    // Cocoa's common run-loop sources flush QPA/Quick without taking native
-    // NSEvents away from SDL_WaitEventTimeout's Cocoa dispatcher.
-    @autoreleasepool {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
-        toolbar = auroraToolbar(nativeWindow(window));
-        if (qtTitleVisible)
-            [toolbar checkQtTitleBar];
-        if (qtTitleVisible || switching || refreshingDisplay)
-            [toolbar checkDisplays];
+    const auto needsPump = [&] {
+        return qtTitleVisible || qtControlsVisible || qtAppearanceVisible ||
+            [toolbar displaySwitchPending] || [toolbar displayQueryPending] || [toolbar privacyDisplayRefreshPending] ||
+            [toolbar sessionSafetyPending] || [toolbar privacyQueryPending] || [toolbar captureGainPending];
+    };
+    if (needsPump()) {
+        // Service pending AppKit callbacks with the chrome hidden, without consuming SDL's native events.
+        @autoreleasepool {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+            toolbar = auroraToolbar(nativeWindow(window));
+            if (qtTitleVisible)
+                [toolbar checkQtTitleBar];
+            if (qtTitleVisible || [toolbar displaySwitchPending] || [toolbar privacyDisplayRefreshPending])
+                [toolbar checkDisplays];
+        }
     }
-    return qtTitleVisible || qtControlsVisible || qtAppearanceVisible ||
-           [toolbar displaySwitchPending] || [toolbar sessionSafetyPending] || [toolbar captureGainPending];
+    if (needsPump())
+        return std::min(idleWaitMs, 16);
+    return toolbar ? [toolbar privacyStatusWaitWithLimit:idleWaitMs] : idleWaitMs;
 }
 
 bool auroraRouteLocalSessionKey(SDL_Window* window, const SDL_KeyboardEvent& key, bool captureActive)

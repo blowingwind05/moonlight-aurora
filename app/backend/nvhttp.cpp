@@ -557,15 +557,25 @@ QByteArray NvHTTP::sendAuroraDisplayControl(const QString& action, const QString
 {
     constexpr qint64 maxResponse = 8192;
     bool notFound = false;
-    const auto query = QStringLiteral("operation=") + action +
-        (id.isEmpty() ? QString() : QStringLiteral("&id=") + id);
-    QScopedPointer<QNetworkReply> reply(openAuroraPairedPost(QStringLiteral("aurora-session-displays"),
+    const auto operation = QStringLiteral("operation=") + action;
+    const bool createsWithId = action == QLatin1String("create") && !id.isEmpty();
+    const auto query = operation + (id.isEmpty() ? QString() :
+        (createsWithId ? QStringLiteral("&request=") : QStringLiteral("&id=")) + id);
+    QScopedPointer<QNetworkReply> reply(openAuroraPairedPost(createsWithId
+        ? QStringLiteral("aurora-session-displays-v2") : QStringLiteral("aurora-session-displays"),
         query, clientIdentity, maxResponse, &notFound));
+    // A pinned 404 from an older host confirms that it did not handle the request.
+    if (createsWithId && notFound) {
+        notFound = false;
+        reply.reset(openAuroraPairedPost(QStringLiteral("aurora-session-displays"),
+            operation, clientIdentity, maxResponse, &notFound));
+    }
     if (notFound)
         return QByteArrayLiteral("unsupported");
     const auto body = reply->read(maxResponse + 1);
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if ((status != 200 && status != 202) || body.isEmpty() || body.size() > maxResponse || body.contains('\0')) {
+    if ((status != 200 && status != 202 && status != 409 && status != 503) ||
+            body.isEmpty() || body.size() > maxResponse || body.contains('\0')) {
         throw GfeHttpResponseException(400, "Invalid Aurora display control response");
     }
     return body;
@@ -910,8 +920,17 @@ NvHTTP::openConnection(QUrl baseUrl,
         return reply;
     }
 
+    // Display control can return an authenticated topology together with a rejection.
+    // Retain it through the exact-endpoint verification below.
+    const int responseStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const auto replyError = reply->error();
+    const bool displayRejection = pinnedPostIdentity && !pairedGet && m_ExactEndpoint && url.scheme() == "https" &&
+        (command == "aurora-session-displays" || command == "aurora-session-displays-v2") &&
+        ((responseStatus == 409 && replyError == QNetworkReply::ContentConflictError) ||
+         (responseStatus == 503 && replyError == QNetworkReply::ServiceUnavailableError));
+
     // Handle error
-    if (reply->error() != QNetworkReply::NoError)
+    if (replyError != QNetworkReply::NoError && !displayRejection)
     {
         if (logLevel >= NvLogLevel::NVLL_ERROR) {
             qWarning() << command << "request failed with error:" << reply->error();

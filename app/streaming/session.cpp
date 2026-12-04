@@ -2257,7 +2257,7 @@ void Session::execInternal()
                     m_InputHandler->setCaptureActive(true);
             }
         }
-        const bool qtChromeVisible = serviceAuroraQtChrome(m_Window);
+        [[maybe_unused]] const int auroraChromeWaitMs = serviceAuroraQtChrome(m_Window, isEmbedded ? 80 : 1000);
         if (routeSwitchInput.fd >= 0 && poll(&routeSwitchInput, 1, 0) > 0) {
             if (routeSwitchInput.revents & (POLLERR | POLLNVAL)) {
                 routeSwitchInput.fd = -1;
@@ -2359,7 +2359,8 @@ void Session::execInternal()
         if (m_AuroraDisplayBarrier.pending()) eventTimeout = 16;
 #endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
-        if (waitingForAuroraVideo || qtChromeVisible || m_WaitingForMacFullscreenDecoder) eventTimeout = 16;
+        if (waitingForAuroraVideo || m_WaitingForMacFullscreenDecoder) eventTimeout = 16;
+        eventTimeout = qMin(eventTimeout, auroraChromeWaitMs);
 #endif
         if (waitForEvent && !SDL_WaitEventTimeout(&event, eventTimeout)) {
             presence.runCallbacks();

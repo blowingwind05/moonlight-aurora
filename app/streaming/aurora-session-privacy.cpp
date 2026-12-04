@@ -55,6 +55,7 @@ struct SessionCommandOutcome {
 };
 
 static constexpr int SessionCommandTimeoutMs = 8000;
+static constexpr int PrivacyStatusTimeoutMs = 4000;
 
 static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, const QString& command,
                                           const QStringList& options, int maxOutput, const std::atomic<bool>& live,
@@ -169,7 +170,7 @@ AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, Au
     }
     const auto output = runAuroraSessionCommand(target, QStringLiteral("privacy"),
         {QString::fromLatin1(verb)}, 16, live,
-        operation == AuroraPrivacyOperation::Status ? AuroraSessionStatusTimeoutMs : SessionCommandTimeoutMs);
+        operation == AuroraPrivacyOperation::Status ? PrivacyStatusTimeoutMs : SessionCommandTimeoutMs);
     if (output == "on") return AuroraPrivacyState::On;
     if (output == "off") return AuroraPrivacyState::Off;
     if (output == "display-off") return AuroraPrivacyState::DisplayOff;
