@@ -80,6 +80,10 @@ struct AuroraSessionPrivacy {
     std::function<bool(quint32, quint32)> presentDisplayAfter;
     std::function<void()> releaseDisplayInput;
 
+    bool modeConfirmed() const {
+        return state == AuroraPrivacyState::Off || state == AuroraPrivacyState::On || state == AuroraPrivacyState::DisplayOff;
+    }
+
     bool canKeepApplication() const {
         return live && !busy && !bitrateBusy && !displayBusy && !safetyEnding &&
             (state == AuroraPrivacyState::Off || state == AuroraPrivacyState::Unsupported);

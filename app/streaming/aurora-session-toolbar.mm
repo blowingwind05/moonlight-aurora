@@ -992,6 +992,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     QString _reconfigurationMessage;
     bool _reconfigurationRequested;
     BitrateMode _bitrateMode;
+    Aurora::StreamSession::SafetyReadBackoff _bitrateStatusBackoff;
+    std::optional<QDeadlineTimer> _bitrateStatusDue;
     QByteArray _bitrateSession;
     quint32 _bitrateRevision;
     int _bitrateRequestedKbps;
@@ -1032,7 +1034,9 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)requestPrivacy:(AuroraPrivacyOperation)operation;
 - (void)checkPrivacyStatus;
 - (BOOL)privacyQueryPending;
-- (int)privacyStatusWaitWithLimit:(int)limit;
+- (void)retryBitrateIfDue;
+- (BOOL)bitrateQueryPending;
+- (int)controlStatusWaitWithLimit:(int)limit;
 - (void)updatePrivacyMenu;
 - (void)configureSessionSafety;
 - (void)clearSessionSafetyControls;
@@ -1832,11 +1836,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const bool bitrateBusy = privacy && privacy->bitrateBusy;
     const bool hasTarget = privacy && privacy->live && !privacy->target.program.isEmpty();
     const auto mode = hasTarget ? privacy->state : AuroraPrivacyState::Unavailable;
-    const bool privacyAvailable = hasTarget && mode != AuroraPrivacyState::Unsupported;
+    const bool canCheckPrivacy = hasTarget && mode != AuroraPrivacyState::Unsupported;
+    const bool privacyWritable = canCheckPrivacy && privacy->modeConfirmed() && !privacy->busy && !privacy->displayBusy;
     QVariantMap privacyScreen;
     QString privacyMessage;
-    if (privacyAvailable) {
-        privacyScreen.insert(QStringLiteral("writable"), !privacy->busy && !privacy->displayBusy);
+    if (canCheckPrivacy) {
+        privacyScreen.insert(QStringLiteral("writable"), privacyWritable);
         for (const auto& option : PrivacyChoices) {
             if (mode == option.state)
                 privacyScreen.insert(QStringLiteral("mode"), QString::fromNSString(option.preference));
@@ -1846,7 +1851,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         else if (privacy->changeRejected)
             privacyMessage = QStringLiteral("被控端未确认所选模式");
         else if (!privacyScreen.contains(QStringLiteral("mode")))
-            privacyMessage = QStringLiteral("隐私保护状态暂未确认，正在重试。");
+            privacyMessage = _privacyStatusDue ? QStringLiteral("隐私保护状态暂未确认，正在重试。")
+                                              : QStringLiteral("隐私保护状态暂未确认。");
+    } else {
+        privacyMessage = mode == AuroraPrivacyState::Unsupported ? QStringLiteral("当前会话不支持隐私保护。")
+                                                                : QStringLiteral("当前连接无法确认隐私保护状态。");
     }
     const bool gainAvailable = _captureGain.confirmed.has_value() && !_captureGain.unsupported;
     const bool gainPending = !_captureGain.unsupported &&
@@ -1886,9 +1895,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         {QStringLiteral("videoSettingsMessage"), feedback},
         {QStringLiteral("sessionSafety"), [self sessionSafetySnapshot]},
         {QStringLiteral("audioGain"), gain},
-        {QStringLiteral("privacyScreen"), privacyAvailable ? QVariant(privacyScreen) : QVariant()},
+        {QStringLiteral("privacyScreen"), canCheckPrivacy ? QVariant(privacyScreen) : QVariant()},
         {QStringLiteral("privacyScreenMessage"), privacyMessage},
-        {QStringLiteral("privacyAppearanceAvailable"), privacyAvailable && !privacy->busy},
+        {QStringLiteral("privacyAppearanceAvailable"), privacyWritable},
     };
     _qtControls->rootObject()->setProperty("controlState", state);
 }
@@ -2181,22 +2190,23 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             modes.focusRingType = NSFocusRingTypeNone;
             modes.identifier = @"auroraPrivacyMode";
             modes.selectedSegment = selected;
-            modes.enabled = hasTarget && !busy && state != AuroraPrivacyState::Unsupported;
+            modes.enabled = hasTarget && privacy->modeConfirmed() && !busy && !privacy->displayBusy;
             [modes setAccessibilityLabel:@"隐私保护"];
             [body addSubview:modes];
             y += 32;
 
             if (busy) label(@"正在确认隐私保护…", YES);
-            else if (!hasTarget || state == AuroraPrivacyState::Unsupported) label(@"当前会话不支持隐私保护", YES);
+            else if (!hasTarget) label(@"当前连接无法确认隐私保护状态。", YES);
+            else if (state == AuroraPrivacyState::Unsupported) label(@"当前会话不支持隐私保护。", YES);
             else if (privacy->changeRejected) label(@"被控端未确认所选模式", YES);
             else if (selected < 0) {
-                label(@"隐私保护状态暂未确认，可直接选择模式。", YES);
+                label(_privacyStatusDue ? @"隐私保护状态暂未确认，正在重试。" : @"隐私保护状态暂未确认。", YES);
             }
             if (auroraMacSessionChromeEnabled()) {
                 auto* appearance = [self controlRow:@"设置隐私屏保" symbol:@"photo" y:y
                     action:@selector(openPrivacyAppearance:) tag:0 next:YES];
                 appearance.identifier = @"auroraPrivacyAppearance";
-                appearance.enabled = hasTarget && !busy && state != AuroraPrivacyState::Unsupported;
+                appearance.enabled = modes.enabled;
                 [body addSubview:appearance];
                 y += 34;
             }
@@ -2260,11 +2270,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)activateControlPage:(NSInteger)page
 {
     _controlPage = page;
-    if (_controlPage == 1 && (_bitrateMode == BitrateMode::Unchecked || _bitrateMode == BitrateMode::Retry)) {
-        [self requestBitrate:AuroraBitrate::Request{}];
-    }
-    if (_controlPage == 2)
-        [self checkCaptureGain];
 }
 
 - (void)runControlAction:(NSButton*)button
@@ -2474,7 +2479,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)openPrivacyAppearance:(id)sender
 {
     if (_appearanceEditor || !_controlCenter.visible || [self fullscreenTransitioning] ||
-        !privacy || !privacy->live || privacy->target.program.isEmpty()) return;
+        !privacy || !privacy->live || !privacy->modeConfirmed() || privacy->busy || privacy->displayBusy) return;
 
     auto editor = std::make_unique<AuroraMacPrivacyAppearanceView>(
         auroraMacSessionQml(QStringLiteral("MacPrivacyScreensaverEditor.qml")));
@@ -2999,6 +3004,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         return;
     }
 
+    _bitrateStatusDue.reset();
     privacy->bitrateBusy = true;
     [self updateBitrateControls];
     const std::weak_ptr<AuroraSessionPrivacy> weak(privacy);
@@ -3031,6 +3037,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     // Keep a status retry bound to the same server session token.
     if (AuroraBitrate::parseConfirmation(request, reply, confirmed) && (_bitrateSession.isEmpty() ||
             (confirmed.session == _bitrateSession && confirmed.revision >= _bitrateRevision))) {
+        _bitrateStatusBackoff.reset();
         _bitrateMode = BitrateMode::Live;
         _bitrateSession = confirmed.session;
         _bitrateRevision = confirmed.revision;
@@ -3040,19 +3047,17 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         if (request.setting()) {
             [self saveControlValue:[NSString stringWithFormat:@"%d", _bitrateRequestedKbps] forKey:@"bitrate"];
         }
-    } else if (reply == "unsupported" && (!request.setting() || restartUnsupported)) {
+    } else if (reply == "unsupported") {
+        _bitrateStatusBackoff.reset();
         _bitrateMode = BitrateMode::SavedOnly;
     } else {
         _bitrateMode = BitrateMode::Retry;
+        if (const auto delay = _bitrateStatusBackoff.nextRetryMs())
+            _bitrateStatusDue.emplace(*delay, Qt::PreciseTimer);
     }
-    if (restartUnsupported) {
+    if (restartUnsupported)
         [self requestBitrateReconfiguration:request.kbps.toInt()];
-    } else if (_controlCenter.visible && _controlPage == 1) {
-        [self updateBitrateControls];
-        if (request.setting() && _bitrateMode == BitrateMode::Retry) {
-            [self requestBitrate:AuroraBitrate::Request{}];
-        }
-    }
+    [self updateBitrateControls];
 }
 
 - (void)showConnectionDetails:(id)sender
@@ -3459,7 +3464,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         const bool queued = change != _safetyChanges.cend();
         const bool enabled = queued ? change->enabled : _sessionSafety.value(QLatin1String(option.value)).toBool();
         control.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
-        control.enabled = !queued && _sessionSafety.value(QLatin1String(option.available)).toBool();
+        control.enabled = !queued && _sessionSafety.value(QStringLiteral("capabilitiesKnown")).toBool() &&
+            _sessionSafety.value(QLatin1String(option.available)).toBool();
         control.toolTip = help[index];
     }
     const auto messageFrame = _sessionSafetyMessage.frame;
@@ -3485,7 +3491,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)requestSessionSafety:(const QString&)name enabled:(BOOL)enabled
 {
     if (_sessionSafetyEnding || !_sessionSafety.value(QStringLiteral("commandAvailable")).toBool() ||
-        _safetyChanges.contains(name)) return;
+        !_sessionSafety.value(QStringLiteral("capabilitiesKnown")).toBool() || _safetyChanges.contains(name)) return;
     for (const auto& option : AuroraMacSessionSafety::Options) {
         if (name != QLatin1String(option.name)) continue;
         if (_sessionSafety.value(QLatin1String(option.available)).toBool() &&
@@ -3581,6 +3587,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             }
             if (reading && unsupported) {
                 state.insert(QStringLiteral("commandAvailable"), false);
+                state.insert(QStringLiteral("unsupported"), true);
+                state.remove(QStringLiteral("capabilitiesKnown"));
                 for (const auto& option : AuroraMacSessionSafety::Options)
                     state.insert(QLatin1String(option.available), false);
             }
@@ -3634,11 +3642,26 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     return privacy && privacy->live && privacy->busy;
 }
 
-- (int)privacyStatusWaitWithLimit:(int)limit
+- (void)retryBitrateIfDue
 {
-    if (!_privacyStatusDue || !privacy || !privacy->live || privacy->busy || privacy->displayBusy)
+    if (_bitrateStatusDue && _bitrateStatusDue->hasExpired())
+        [self requestBitrate:AuroraBitrate::Request{}];
+}
+
+- (BOOL)bitrateQueryPending
+{
+    return privacy && privacy->live && privacy->bitrateBusy;
+}
+
+- (int)controlStatusWaitWithLimit:(int)limit
+{
+    if (!privacy || !privacy->live)
         return limit;
-    return static_cast<int>(std::clamp<qint64>(_privacyStatusDue->remainingTime(), 1, limit));
+    if (_privacyStatusDue && !privacy->busy && !privacy->displayBusy)
+        limit = static_cast<int>(std::clamp<qint64>(_privacyStatusDue->remainingTime(), 1, limit));
+    if (_bitrateStatusDue && !privacy->bitrateBusy)
+        limit = static_cast<int>(std::clamp<qint64>(_bitrateStatusDue->remainingTime(), 1, limit));
+    return limit;
 }
 
 - (void)requestPrivacy:(AuroraPrivacyOperation)operation
@@ -3677,12 +3700,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 current->changeRejected = result != choice->state;
             AuroraSessionToolbarController* toolbar = auroraToolbar(nativeWindow(SDL_GetWindowFromID(windowId)));
             if (toolbar && toolbar->privacy == current) {
-                const bool validMode = result == AuroraPrivacyState::On || result == AuroraPrivacyState::Off ||
-                                       result == AuroraPrivacyState::DisplayOff;
+                const bool validMode = current->modeConfirmed();
                 if (validMode || result == AuroraPrivacyState::Unsupported) {
                     toolbar->_privacyStatusBackoff.reset();
-                } else {
-                    toolbar->_privacyStatusDue.emplace(toolbar->_privacyStatusBackoff.nextDelayMs(), Qt::PreciseTimer);
+                } else if (const auto delay = toolbar->_privacyStatusBackoff.nextRetryMs()) {
+                    toolbar->_privacyStatusDue.emplace(*delay, Qt::PreciseTimer);
                 }
                 if (result == AuroraPrivacyState::Unsupported)
                     toolbar->_privacyPreferencePending = false;
@@ -3725,7 +3747,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)requestControlPrivacy:(const QString&)mode
 {
-    if (!privacy || !privacy->live || privacy->busy || privacy->displayBusy || privacy->state == AuroraPrivacyState::Unsupported)
+    if (!privacy || !privacy->live || privacy->busy || privacy->displayBusy || !privacy->modeConfirmed())
         return;
     for (const auto& choice : PrivacyChoices) {
         if (mode != QString::fromNSString(choice.preference)) continue;
@@ -3885,10 +3907,12 @@ int serviceAuroraQtChrome(SDL_Window* window, int idleWaitMs)
     [toolbar checkSessionSafety];
     [toolbar checkPrivacyStatus];
     [toolbar retryCaptureGainIfDue];
+    [toolbar retryBitrateIfDue];
     const auto needsPump = [&] {
         return qtTitleVisible || qtControlsVisible || qtAppearanceVisible ||
             [toolbar displaySwitchPending] || [toolbar displayQueryPending] || [toolbar privacyDisplayRefreshPending] ||
-            [toolbar sessionSafetyPending] || [toolbar privacyQueryPending] || [toolbar captureGainPending];
+            [toolbar sessionSafetyPending] || [toolbar privacyQueryPending] || [toolbar captureGainPending] ||
+            [toolbar bitrateQueryPending];
     };
     if (needsPump()) {
         // Service pending AppKit callbacks with the chrome hidden, without consuming SDL's native events.
@@ -3903,7 +3927,7 @@ int serviceAuroraQtChrome(SDL_Window* window, int idleWaitMs)
     }
     if (needsPump())
         return std::min(idleWaitMs, 16);
-    return toolbar ? [toolbar privacyStatusWaitWithLimit:idleWaitMs] : idleWaitMs;
+    return toolbar && idleWaitMs > 0 ? [toolbar controlStatusWaitWithLimit:idleWaitMs] : idleWaitMs;
 }
 
 bool auroraRouteLocalSessionKey(SDL_Window* window, const SDL_KeyboardEvent& key, bool captureActive)
