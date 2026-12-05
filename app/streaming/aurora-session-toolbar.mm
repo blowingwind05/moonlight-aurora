@@ -1837,7 +1837,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const bool hasTarget = privacy && privacy->live && !privacy->target.program.isEmpty();
     const auto mode = hasTarget ? privacy->state : AuroraPrivacyState::Unavailable;
     const bool canCheckPrivacy = hasTarget && mode != AuroraPrivacyState::Unsupported;
-    const bool privacyWritable = canCheckPrivacy && privacy->modeConfirmed() && !privacy->busy && !privacy->displayBusy;
+    const bool privacyWritable = canCheckPrivacy && !privacy->busy && !privacy->displayBusy;
     QVariantMap privacyScreen;
     QString privacyMessage;
     if (canCheckPrivacy) {
@@ -1897,7 +1897,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         {QStringLiteral("audioGain"), gain},
         {QStringLiteral("privacyScreen"), canCheckPrivacy ? QVariant(privacyScreen) : QVariant()},
         {QStringLiteral("privacyScreenMessage"), privacyMessage},
-        {QStringLiteral("privacyAppearanceAvailable"), privacyWritable},
+        {QStringLiteral("privacyAppearanceAvailable"), privacyWritable && privacy->modeConfirmed()},
     };
     _qtControls->rootObject()->setProperty("controlState", state);
 }
@@ -2190,7 +2190,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             modes.focusRingType = NSFocusRingTypeNone;
             modes.identifier = @"auroraPrivacyMode";
             modes.selectedSegment = selected;
-            modes.enabled = hasTarget && privacy->modeConfirmed() && !busy && !privacy->displayBusy;
+            modes.enabled = hasTarget && state != AuroraPrivacyState::Unsupported && !busy && !privacy->displayBusy;
             [modes setAccessibilityLabel:@"隐私保护"];
             [body addSubview:modes];
             y += 32;
@@ -2206,7 +2206,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 auto* appearance = [self controlRow:@"设置隐私屏保" symbol:@"photo" y:y
                     action:@selector(openPrivacyAppearance:) tag:0 next:YES];
                 appearance.identifier = @"auroraPrivacyAppearance";
-                appearance.enabled = modes.enabled;
+                appearance.enabled = modes.enabled && privacy->modeConfirmed();
                 [body addSubview:appearance];
                 y += 34;
             }
@@ -3747,7 +3747,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)requestControlPrivacy:(const QString&)mode
 {
-    if (!privacy || !privacy->live || privacy->busy || privacy->displayBusy || !privacy->modeConfirmed())
+    if (!privacy || !privacy->live || privacy->target.program.isEmpty() || privacy->busy || privacy->displayBusy ||
+        privacy->state == AuroraPrivacyState::Unsupported)
         return;
     for (const auto& choice : PrivacyChoices) {
         if (mode != QString::fromNSString(choice.preference)) continue;
