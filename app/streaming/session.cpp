@@ -2249,10 +2249,13 @@ void Session::execInternal()
             if (m_VideoDecoder && m_VideoDecoder->hasAuroraReadyFrame()) {
                 waitingForAuroraVideo = false;
                 emit auroraVideoReady();
-                if (m_IsFullScreen)
-                    SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
                 const bool installed = installAuroraSessionToolbar(m_Window, m_Computer->name,
                     SDL_AtomicGet(&m_AuroraConnectionPoor) != 0, m_AuroraPrivacy, m_ActiveVideoWidth, m_ActiveVideoHeight, true);
+                if (m_IsFullScreen) {
+                    prepareAuroraSessionToolbarForFullscreenChange(m_Window);
+                    const bool accepted = SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag) == 0;
+                    finishAuroraSessionToolbarFullscreenChange(m_Window, accepted);
+                }
                 if (m_IsFullScreen || !installed)
                     m_InputHandler->setCaptureActive(true);
             }
