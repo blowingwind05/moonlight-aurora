@@ -1930,13 +1930,13 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (BOOL)renderQtControlCenter
 {
-    if ([self fullscreenTransitioning] || !auroraMacSessionChromeEnabled()) return NO;
+    if ([self fullscreenTransitioning] || QGuiApplication::platformName() != QStringLiteral("cocoa")) return NO;
     if (!_qtControls) {
         _qtControls = new AuroraMacControlsView(auroraMacSessionQml(QStringLiteral("MacStreamControls.qml")));
-        if (_qtControls->status() != QQuickView::Ready) {
+        if (_qtControls->status() != QQuickView::Ready || !_qtControls->rootObject()) {
             delete _qtControls;
             _qtControls = nullptr;
-            qWarning("Aurora Qt controls could not be loaded. Using the native menu.");
+            qWarning("Aurora Qt control center could not be loaded.");
             return NO;
         }
         _qtControls->onOpenPage = [self](int page) { [self activateControlPage:page]; };
@@ -1994,9 +1994,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [_controlCenter setContentSize:NSMakeSize(ControlPanelWidth, panelHeight)];
 }
 
-- (void)renderControlCenter
+- (BOOL)renderControlCenter
 {
-    if (!_controlCenter || _appearanceEditor) return;
+    if (!_controlCenter || _appearanceEditor) return NO;
     NSView* root = _controlCenter.contentView;
     _bitrateLabel = nil;
     _bitrateFeedback = nil;
@@ -2014,255 +2014,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _qtControls->hide();
     }
     root.subviews = @[];
-    if ([self renderQtControlCenter]) return;
-    auto* body = [[[AuroraControlPageView alloc] initWithFrame:NSMakeRect(0, 0, 274, 0)] autorelease];
-    CGFloat y = 0;
-    auto row = [&](NSString* title, NSString* symbol, SEL action, NSInteger tag, BOOL next = NO) {
-        [body addSubview:[self controlRow:title symbol:symbol y:y action:action tag:tag next:next]];
-        y += 34;
-    };
-    auto label = [&](NSString* text, BOOL muted = NO) {
-        auto* field = [NSTextField labelWithString:text];
-        field.textColor = rgb(muted ? 0x526176 : 0x19283f);
-        field.font = [NSFont systemFontOfSize:muted ? 12 : 13];
-        field.frame = NSMakeRect(8, y + 4, 258, 18);
-        [body addSubview:field];
-        y += ControlLabelRowHeight;
-        return field;
-    };
-    auto choice = [&](NSString* title, NSString* key, NSArray<NSString*>* labels, NSArray<NSString*>* values) {
-        label(title);
-        auto* group = [[[NSView alloc] initWithFrame:NSMakeRect(8, y, 258, 26)] autorelease];
-        group.identifier = key;
-        [group setAccessibilityLabel:title];
-        constexpr CGFloat gap = 4;
-        NSFont* font = [NSFont systemFontOfSize:12];
-        std::vector<CGFloat> widths;
-        CGFloat total = 0;
-        for (NSString* text in labels) {
-            const CGFloat width = std::ceil([text sizeWithAttributes:@{NSFontAttributeName:font}].width) + 10;
-            widths.push_back(width);
-            total += width;
-        }
-        const CGFloat available = NSWidth(group.bounds) - gap * (labels.count - 1);
-        const CGFloat scale = std::min<CGFloat>(1, available / total);
-        const CGFloat extra = std::max<CGFloat>(0, (available - total) / labels.count);
-        CGFloat x = 0;
-        for (NSUInteger index = 0; index < labels.count; index++) {
-            const CGFloat buttonWidth = index + 1 == labels.count ? NSWidth(group.bounds) - x :
-                std::floor(widths[index] * scale + extra);
-            auto* button = [[[AuroraToolbarButton alloc] initWithLabel:labels[index] symbol:@""
-                target:self action:@selector(changeControlChoice:) warning:NO] autorelease];
-            button.frame = NSMakeRect(x, 0, buttonWidth, 26);
-            button.identifier = values[index];
-            button.enabled = _preferences != nil;
-            [button useOptionStyle:[values[index] isEqualToString:_preferences[key]]];
-            [group addSubview:button];
-            x += buttonWidth + gap;
-        }
-        [body addSubview:group];
-        y += 32;
-    };
-    auto toggle = [&](NSString* title, NSString* key, BOOL invert = NO) {
-        auto* field = [NSTextField labelWithString:title];
-        field.font = [NSFont systemFontOfSize:13];
-        field.textColor = rgb(0x19283f);
-        field.frame = NSMakeRect(8, y + 7, 190, 18);
-        [body addSubview:field];
-        auto* button = [[[NSSwitch alloc] initWithFrame:NSMakeRect(221, y + 4, 45, 23)] autorelease];
-        button.controlSize = NSControlSizeSmall;
-        button.focusRingType = NSFocusRingTypeNone;
-        button.identifier = key;
-        button.state = ([_preferences[key] isEqualToString:@"on"] != invert) ? NSControlStateValueOn : NSControlStateValueOff;
-        button.target = self;
-        button.action = @selector(changeControlSwitch:);
-        button.enabled = _preferences != nil;
-        [button setAccessibilityLabel:title];
-        if ([key isEqualToString:@"mouse-buttons-swap"])
-            _swapMouseButtonsSwitch = button;
-        else if ([key isEqualToString:@"reverse-scroll-direction"])
-            _reverseScrollDirectionSwitch = button;
-        [body addSubview:button];
-        y += 31;
-    };
-
-    NSArray<NSString*>* titles = @[@"画质", @"声音", @"输入", @"安全"];
-    NSArray<NSString*>* icons = @[@"display", @"speaker.wave.2", @"computermouse", @"shield"];
-    if (_controlPage == 0) {
-        for (NSUInteger index = 0; index < titles.count; index++) {
-            row(titles[index], icons[index], @selector(openControlPage:), index + 1, YES);
-        }
-        auto* divider = [[[NSBox alloc] initWithFrame:NSMakeRect(0, y + 5, 274, 1)] autorelease];
-        divider.boxType = NSBoxSeparator;
-        [body addSubview:divider];
-        y += 11;
-        if (_showFloatingControls)
-            row(@"连接详情", @"info.circle", @selector(showFullscreenDetails:), 0);
-        row(_showFloatingControls ? @"退出沉浸全屏" : @"沉浸全屏", @"arrow.up.left.and.arrow.down.right",
-            @selector(runControlAction:), static_cast<NSInteger>(AuroraToolbarAction::ToggleFullscreen));
-        row(@"断开远控", @"rectangle.portrait.and.arrow.right", @selector(runControlAction:),
-            static_cast<NSInteger>(AuroraToolbarAction::Disconnect));
-    } else {
-        row(titles[_controlPage - 1], @"arrow.left", @selector(openControlPage:), 0);
-        if (_controlPage != 4) {
-            auto* note = [NSTextField labelWithString:_reconfigurationRequested ? @"正在应用设置…" : @""];
-            note.font = [NSFont systemFontOfSize:11];
-            note.textColor = rgb(0x526176);
-            note.frame = NSMakeRect(86, 9, 180, 18);
-            note.alignment = NSTextAlignmentRight;
-            [body addSubview:note];
-            _reconfigurationFeedback = note;
-        }
-        switch (_controlPage) {
-        case 1: {
-            choice(@"分辨率", @"resolution", @[@"跟随被控端", @"720p", @"1080p", @"1440p", @"4K"],
-                   @[@"host", @"1280x720", @"1920x1080", @"2560x1440", @"3840x2160"]);
-            choice(@"帧率", @"fps", @[@"30 FPS", @"60 FPS", @"120 FPS", @"144 FPS"], @[@"30", @"60", @"120", @"144"]);
-            auto* bitrateTitle = label(@"视频码率");
-            auto* value = [NSTextField labelWithString:@""];
-            value.font = [NSFont systemFontOfSize:12];
-            value.textColor = rgb(0x526176);
-            value.alignment = NSTextAlignmentRight;
-            value.frame = NSMakeRect(160, NSMinY(bitrateTitle.frame), 106, 18);
-            [body addSubview:value];
-            auto* rate = [NSSlider sliderWithValue:0.5 minValue:0.5
-                maxValue:150 target:self action:@selector(changeControlBitrate:)];
-            rate.frame = NSMakeRect(8, y, 258, 25);
-            rate.continuous = NO;
-            rate.focusRingType = NSFocusRingTypeNone;
-            [rate setAccessibilityLabel:@"视频码率（Mbps）"];
-            [body addSubview:rate];
-            _bitrateLabel = value;
-            _bitrateSlider = rate;
-            y += 29;
-            _bitrateFeedback = label(@"", YES);
-            [self updateBitrateControls];
-            choice(@"视频编码", @"video-codec", @[@"自动", @"H.264", @"HEVC", @"AV1"], @[@"auto", @"H.264", @"HEVC", @"AV1"]);
-            toggle(@"HDR", @"hdr");
-            break;
-        }
-        case 2: {
-            if (_captureGain.confirmed) {
-                auto* title = label(@"采集音量");
-                _captureGainLabel = [NSTextField labelWithString:@""];
-                _captureGainLabel.identifier = @"capture-audio-gain-confirmed";
-                _captureGainLabel.font = [NSFont systemFontOfSize:12];
-                _captureGainLabel.textColor = rgb(0x526176);
-                _captureGainLabel.alignment = NSTextAlignmentRight;
-                _captureGainLabel.frame = NSMakeRect(126, NSMinY(title.frame), 140, 18);
-                [body addSubview:_captureGainLabel];
-                [self updateCaptureGainConfirmation];
-
-                auto* gain = [[[AuroraCaptureGainSlider alloc] initWithFrame:NSMakeRect(8, y, 258, 25)] autorelease];
-                gain.identifier = @"capture-audio-gain";
-                gain.minValue = 0;
-                gain.maxValue = 100;
-                gain.intValue = _captureGain.selected.value_or(*_captureGain.confirmed);
-                gain.continuous = YES;
-                gain.focusRingType = NSFocusRingTypeNone;
-                gain.enabled = [self canWriteCaptureGain];
-                gain.target = self;
-                gain.action = @selector(changeCaptureGain:);
-                [gain setAccessibilityLabel:@"采集音量（百分比）"];
-                [body addSubview:gain];
-                _captureGainSlider = gain;
-                y += 29;
-            }
-            choice(@"音频配置", @"audio-config", @[@"立体声", @"5.1 环绕声", @"7.1 环绕声"],
-                   @[@"stereo", @"5.1-surround", @"7.1-surround"]);
-            _audioShowsNextConnectionMute = [self offersNextConnectionMute];
-            if (_audioShowsNextConnectionMute)
-                toggle(@"远端扬声器静音", @"audio-on-host", YES);
-            break;
-        }
-        case 3:
-            choice(@"鼠标模式", @"absolute-mouse", @[@"桌面指针", @"锁定鼠标"], @[@"on", @"off"]);
-            toggle(@"交换鼠标左右键", @"mouse-buttons-swap");
-            toggle(@"反转滚轮", @"reverse-scroll-direction");
-            row(@"释放当前鼠标", @"computermouse", @selector(runControlAction:),
-                static_cast<NSInteger>(AuroraToolbarAction::ReleaseMouse));
-            break;
-        case 4: {
-            label(@"隐私保护");
-            const bool hasTarget = privacy && privacy->live && !privacy->target.program.isEmpty();
-            const auto state = hasTarget ? privacy->state : AuroraPrivacyState::Unavailable;
-            const bool busy = hasTarget && privacy->busy;
-
-            NSMutableArray<NSString*>* labels = [NSMutableArray arrayWithCapacity:PrivacyChoices.size()];
-            NSInteger selected = -1;
-            for (const auto& choice : PrivacyChoices) {
-                if (state == choice.state) selected = labels.count;
-                [labels addObject:choice.label];
-            }
-            auto* modes = [NSSegmentedControl segmentedControlWithLabels:labels
-                trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changePrivacyMode:)];
-            modes.frame = NSMakeRect(8, y, 258, 26);
-            modes.focusRingType = NSFocusRingTypeNone;
-            modes.identifier = @"auroraPrivacyMode";
-            modes.selectedSegment = selected;
-            modes.enabled = hasTarget && state != AuroraPrivacyState::Unsupported && !busy && !privacy->displayBusy;
-            [modes setAccessibilityLabel:@"隐私保护"];
-            [body addSubview:modes];
-            y += 32;
-
-            if (busy) label(@"正在确认隐私保护…", YES);
-            else if (!hasTarget) label(@"当前连接无法确认隐私保护状态。", YES);
-            else if (state == AuroraPrivacyState::Unsupported) label(@"当前会话不支持隐私保护。", YES);
-            else if (privacy->changeRejected) label(@"被控端未确认所选模式", YES);
-            else if (selected < 0) {
-                label(_privacyStatusDue ? @"隐私保护状态暂未确认，正在重试。" : @"隐私保护状态暂未确认。", YES);
-            }
-            if (auroraMacSessionChromeEnabled()) {
-                auto* appearance = [self controlRow:@"设置隐私屏保" symbol:@"photo" y:y
-                    action:@selector(openPrivacyAppearance:) tag:0 next:YES];
-                appearance.identifier = @"auroraPrivacyAppearance";
-                appearance.enabled = modes.enabled && privacy->modeConfirmed();
-                [body addSubview:appearance];
-                y += 34;
-            }
-
-            using AuroraMacSessionSafety::Options;
-            NSArray<NSString*>* safetyLabels = @[@"远程结束后自动锁屏", @"被控端静音", @"结束后恢复被控端声音"];
-            for (size_t index = 0; index < Options.size(); ++index) {
-                auto* field = [NSTextField labelWithString:safetyLabels[index]];
-                field.font = [NSFont systemFontOfSize:13];
-                field.textColor = rgb(0x19283f);
-                field.frame = NSMakeRect(8, y + 7, 190, 18);
-                [body addSubview:field];
-
-                auto* control = [[[NSSwitch alloc] initWithFrame:NSMakeRect(221, y + 4, 45, 23)] autorelease];
-                control.controlSize = NSControlSizeSmall;
-                control.identifier = [NSString stringWithUTF8String:Options[index].name];
-                control.target = self;
-                control.action = @selector(changeSessionSafety:);
-                [control setAccessibilityLabel:field.stringValue];
-                [body addSubview:control];
-                _sessionSafetySwitches[index] = control;
-
-                y += 31;
-            }
-            _sessionSafetyMessage = label(@"", YES);
-            [self updateSessionSafety];
-            if (_sessionSafetyMessage.hidden)
-                y -= ControlLabelRowHeight;
-            break;
-        }
-        }
-    }
-
-    auto* scroll = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
-    scroll.drawsBackground = NO;
-    scroll.scrollerStyle = NSScrollerStyleOverlay;
-    scroll.documentView = body;
-    [root addSubview:scroll];
-    [self resizeControlPage:scroll contentHeight:y];
-    [scroll.contentView scrollToPoint:NSZeroPoint];
-    [_controlCenter recalculateKeyViewLoop];
-    _controlCenter.initialFirstResponder = _controlCenter.keyboardNavigation ? body.subviews.firstObject : nil;
-    if (_controlCenter.visible) {
-        [self positionControlCenter];
-        [_controlCenter makeFirstResponder:_controlCenter.initialFirstResponder];
-    }
+    return [self renderQtControlCenter];
 }
 
 - (void)openControlPage:(NSButton*)button
@@ -2419,7 +2171,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         return;
     }
     [self closeConnectionDetails];
-    sendAction(streamWindowId, AuroraToolbarAction::ReleaseMouse);
     _controlAnchor = source;
     _controlPage = 0;
     if (!_controlCenter) {
@@ -2442,7 +2193,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         frame.layer.masksToBounds = YES;
     }
     _controlCenter.keyboardNavigation = keyboard;
-    [self renderControlCenter];
+    if (![self renderControlCenter]) {
+        [self closeControlCenter];
+        return;
+    }
+    sendAction(streamWindowId, AuroraToolbarAction::ReleaseMouse);
     [self positionControlCenter];
     if (_qtTitle && source == _qtTitleHost.quickView) {
         _qtTitle->setSelectedPanel(QStringLiteral("controls"));
@@ -2504,7 +2259,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _appearanceEditor = editor.release();
     _appearanceEditor->onClose = [self] {
         [self endPrivacyAppearance];
-        [self renderControlCenter];
+        if (![self renderControlCenter]) [self closeControlsAndRestoreFocus];
     };
     _appearanceEditor->onImport = [self](int request) { [self pickPrivacyAppearance:request]; };
     _appearanceEditor->onSave = [self](int request, const QVariantMap& style) {
