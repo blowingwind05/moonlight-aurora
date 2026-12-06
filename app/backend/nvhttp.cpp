@@ -291,12 +291,15 @@ NvHTTP::startApp(QString verb,
     const bool pairedEndpoint = streamConfig->requireEncryption && m_ExactEndpoint && !m_ServerCert.isNull() && httpsPort();
     const bool offerClientCursor = requestClientCursor && pairedEndpoint;
     const bool offerDisplaySwitch = requestDisplaySwitch && pairedEndpoint;
-    QString safetyQuery;
+    QString auroraQuery;
 #ifdef AURORA_STREAM_RUNTIME
     if (pairedEndpoint && (verb == "launch" || verb == "resume")) {
+        if (!isGfe) {
+            auroraQuery += QStringLiteral("&auroraVideoBitrateLimitKbps=") + QString::number(AuroraBitrate::MaxKbps);
+        }
         const auto sessionId = qEnvironmentVariable("AURORA_STREAM_SAFETY_SESSION");
         if (isAuroraSafetySessionId(sessionId)) {
-            safetyQuery = QStringLiteral("&auroraSafetySession=") + sessionId;
+            auroraQuery += QStringLiteral("&auroraSafetySession=") + sessionId;
         }
     }
 #endif
@@ -329,7 +332,7 @@ NvHTTP::startApp(QString verb,
                                    "&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+
                                    (offerClientCursor ? QStringLiteral("&auroraClientCursor=1") : QString())+
                                    (offerDisplaySwitch ? QStringLiteral("&auroraDisplaySwitch=1") : QString())+
-                                   safetyQuery + LiGetLaunchUrlQueryParameters(),
+                                   auroraQuery + LiGetLaunchUrlQueryParameters(),
                                    LAUNCH_TIMEOUT_MS);
 
     qInfo() << "Launch response:" << response;
