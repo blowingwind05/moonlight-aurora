@@ -8,6 +8,18 @@
 #include "backend/richpresencemanager.h"
 #include "auroraembedded.h"
 
+#if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
+#include "backend/aurora-paired-control.h"
+
+#include <QUuid>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <memory>
+#endif
+
 #include <Limelight.h>
 #include <SDL.h>
 #include "utils.h"
@@ -2278,6 +2290,94 @@ void Session::execInternal()
     const bool readDisplayControl = isEmbedded && qEnvironmentVariableIntValue(Aurora::StreamSession::DisplayChannel) == 1 &&
         stdinHandle && stdinHandle != INVALID_HANDLE_VALUE && GetFileType(stdinHandle) == FILE_TYPE_PIPE;
     Aurora::DisplayControlReader displayControl;
+    QByteArray controlLine;
+    bool discardControlLine = false;
+    // The encrypted launch requires an exact, pinned HTTPS endpoint. This
+    // loop begins after that launch and the media connection have succeeded.
+    NvAddress controlAddress;
+    QString controlHostId;
+    if (readDisplayControl && m_StreamConfig.requireEncryption) {
+        const auto pairedHost = qEnvironmentVariable("AURORA_GAMESTREAM_PAIRED_HOST_UUID");
+        QReadLocker lock(&m_Computer->lock);
+        if (!m_Computer->serverCert.isNull() && !pairedHost.isEmpty() &&
+            m_Computer->uuid.compare(pairedHost, Qt::CaseInsensitive) == 0) {
+            controlAddress = NvAddress(QHostAddress(m_Computer->activeAddress.address()), m_Computer->activeAddress.port());
+            controlHostId = pairedHost;
+        }
+    }
+    const bool canRunPairedControl = !QHostAddress(controlAddress.address()).isNull() &&
+        controlAddress.port() && !QUuid::fromString(controlHostId).isNull();
+    const auto pairedControlEndpoint = controlAddress.toString();
+    const auto pairedSafetySession = qEnvironmentVariable("AURORA_STREAM_SAFETY_SESSION");
+    struct PairedControlJob {
+        QByteArray id;
+        std::future<AuroraPairedControlResult> result;
+    };
+    std::array<PairedControlJob, Aurora::StreamSession::PairedControlMaxInFlight> pairedJobs;
+    const auto pairedControlCancelled = std::make_shared<std::atomic_bool>(false);
+    QThreadPool pairedControlPool;
+    pairedControlPool.setMaxThreadCount(Aurora::StreamSession::PairedControlMaxInFlight);
+    const auto replyPairedControl = [](const QByteArray& id, const AuroraPairedControlResult& result) {
+        const bool withinLimits = result.exitCode >= 0 && result.exitCode <= 255 &&
+            result.output.size() <= Aurora::StreamSession::PairedControlOutputLimit;
+        QByteArray line = Aurora::StreamSession::PairedControlResponse;
+        line += id + '\t' + QByteArray::number(withinLimits ? result.exitCode : 4) + '\t';
+        if (withinLimits) line += result.output.toBase64();
+        std::puts(line.constData());
+        std::fflush(stdout);
+    };
+    const auto runPairedControl = [&](const QByteArray& line) {
+        if (!canRunPairedControl || m_TransportLost) return;
+        auto fields = line.mid(sizeof(Aurora::StreamSession::PairedControlRequest) - 1).split('\t');
+        const auto id = fields.takeFirst();
+        const auto token = QUuid::fromString(QString::fromLatin1(id));
+        if (token.isNull() || token.toByteArray(QUuid::WithoutBraces) != id) return;
+
+        QStringList args;
+        for (const auto& field : fields) args.append(QString::fromLatin1(field));
+        const auto operation = args.value(0);
+        const bool safety = operation == QLatin1String("session-safety") && args.size() == 5 &&
+            !pairedSafetySession.isEmpty() && args[3] == pairedSafetySession && args[4] != QLatin1String("finish");
+        // The shared HTTPS entry validates the individual actions and arguments.
+        const bool allowed = operation == QLatin1String("display-control") || operation == QLatin1String("privacy") ||
+            operation == QLatin1String("bitrate") || safety;
+        if (!allowed || args.value(1) != pairedControlEndpoint ||
+            args.value(2).compare(controlHostId, Qt::CaseInsensitive) != 0) {
+            replyPairedControl(id, {2, {}});
+            return;
+        }
+        if (std::any_of(pairedJobs.cbegin(), pairedJobs.cend(), [&id](const auto& job) { return job.id == id; }))
+            return;
+        const auto slot = std::find_if(pairedJobs.begin(), pairedJobs.end(), [](const auto& job) { return !job.result.valid(); });
+        if (slot == pairedJobs.end()) {
+            replyPairedControl(id, {4, {}});
+            return;
+        }
+        auto result = std::make_shared<std::promise<AuroraPairedControlResult>>();
+        slot->id = id;
+        slot->result = result->get_future();
+        int timeout = 8000;
+        if (operation == QLatin1String("display-control"))
+            timeout = 20000;
+        else if (safety)
+            timeout = 2000;
+        else if (operation == QLatin1String("privacy") && args.value(3) == QLatin1String("status"))
+            timeout = 4000;
+        const QDeadlineTimer deadline(timeout, Qt::PreciseTimer);
+        pairedControlPool.start(QRunnable::create([result, args = std::move(args), deadline, pairedControlCancelled] {
+            try {
+                result->set_value(runAuroraPairedControl(args, false, deadline, [pairedControlCancelled] {
+                    return pairedControlCancelled->load(std::memory_order_relaxed);
+                }));
+            } catch (...) {
+                result->set_value({4, {}});
+            }
+        }));
+    };
+    if (canRunPairedControl) {
+        std::puts(Aurora::StreamSession::PairedControlAvailable);
+        std::fflush(stdout);
+    }
 #endif
 #endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
@@ -2346,13 +2446,22 @@ void Session::execInternal()
 #endif
 #if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
         if (readDisplayControl) {
+            if (m_TransportLost)
+                pairedControlCancelled->store(true, std::memory_order_relaxed);
+            for (auto& job : pairedJobs) {
+                if (job.result.valid() && job.result.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                    const auto result = job.result.get();
+                    if (!m_TransportLost) replyPairedControl(job.id, result);
+                    job.id.clear();
+                }
+            }
             DWORD available = 0;
             char bytes[128];
             DWORD size = 0;
             if (PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &available, nullptr) && available &&
                 ReadFile(stdinHandle, bytes, qMin(available, DWORD(sizeof(bytes))), &size, nullptr)) {
-                displayControl.feed({bytes, size}, [](Aurora::DisplayControlReader::Command command,
-                                                     uint32_t first, uint32_t second, uint32_t third) {
+                const auto displayCommand = [](Aurora::DisplayControlReader::Command command,
+                                               uint32_t first, uint32_t second, uint32_t third) {
                     switch (command) {
                     case Aurora::DisplayControlReader::Command::Pause:
                         std::puts(pauseAuroraDisplayInput() ? Aurora::StreamSession::DisplayPaused
@@ -2367,7 +2476,27 @@ void Session::execInternal()
                         std::fflush(stdout);
                         break;
                     }
-                });
+                };
+                for (DWORD index = 0; index < size; ++index) {
+                    const char byte = bytes[index];
+                    if (byte == '\n') {
+                        if (!discardControlLine) {
+                            if (controlLine.startsWith(Aurora::StreamSession::PairedControlRequest)) {
+                                runPairedControl(controlLine);
+                            } else {
+                                controlLine += '\n';
+                                displayControl.feed({controlLine.constData(), static_cast<size_t>(controlLine.size())}, displayCommand);
+                            }
+                        }
+                        controlLine.clear();
+                        discardControlLine = false;
+                    } else if (!discardControlLine) {
+                        if (controlLine.size() == Aurora::StreamSession::PairedControlRequestLimit)
+                            discardControlLine = true;
+                        else
+                            controlLine += byte;
+                    }
+                }
             }
         }
         if (isEmbedded) {
@@ -2426,7 +2555,9 @@ void Session::execInternal()
         // and other problems.
         int eventTimeout = isEmbedded ? 80 : 1000;
 #if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
-        if (isEmbedded && !embedded.videoRevealed()) eventTimeout = 16;
+        if (isEmbedded && (!embedded.videoRevealed() ||
+            std::any_of(pairedJobs.cbegin(), pairedJobs.cend(), [](const auto& job) { return job.result.valid(); })))
+            eventTimeout = 16;
 #endif
 #ifdef AURORA_STREAM_RUNTIME
         if (m_AuroraDisplayBarrier.pending()) eventTimeout = 16;
@@ -2890,6 +3021,9 @@ void Session::execInternal()
     }
 
 DispatchDeferredCleanup:
+#if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
+    pairedControlCancelled->store(true, std::memory_order_relaxed);
+#endif
 #ifdef AURORA_STREAM_RUNTIME
     m_AuroraDisplayThread = 0;
     m_AuroraDisplayBarrier.release();

@@ -15,7 +15,6 @@
 #include <QDeadlineTimer>
 #include <QElapsedTimer>
 #include <QFileInfo>
-#include <QProcess>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <bitset>
@@ -110,48 +109,6 @@ namespace {
         }
     };
 
-    QByteArray runSessionSafety(const AuroraSessionPrivacy& session,
-                                const QString& sessionId, const QString& action, int timeoutMs = 8000)
-    {
-        if (!session.live) return {};
-
-        // Reuse the paired command's endpoint, UUID and certificate checks.
-        // The child can be stopped as soon as the playback worker detaches.
-        const auto& target = session.target;
-        QProcess child;
-        child.setProgram(target.program);
-        child.setWorkingDirectory(target.workingDirectory);
-        child.setProcessEnvironment(target.environment);
-        child.setStandardInputFile(QProcess::nullDevice());
-        child.setStandardErrorFile(QProcess::nullDevice());
-        child.setArguments({QStringLiteral("--aurora-runtime"), QStringLiteral("session-safety"),
-                            target.endpoint, target.uuid, sessionId, action});
-
-        constexpr int replyLimit = 64;
-        QElapsedTimer timeout;
-        QByteArray reply;
-        timeout.start();
-        child.start();
-        while (session.live && child.state() != QProcess::NotRunning) {
-            const auto remaining = timeoutMs - timeout.elapsed();
-            if (remaining <= 0) break;
-            child.waitForFinished(static_cast<int>(std::min<qint64>(remaining, 80)));
-            reply += child.read(replyLimit + 1 - reply.size());
-            if (reply.size() > replyLimit) break;
-        }
-        if (child.state() != QProcess::NotRunning) {
-            child.kill();
-            child.waitForFinished(300);
-            return {};
-        }
-        if (!session.live || reply.size() > replyLimit || child.error() == QProcess::FailedToStart ||
-            child.exitStatus() != QProcess::NormalExit || child.exitCode() != 0) return {};
-        reply += child.read(replyLimit + 1 - reply.size());
-        if (reply.size() > replyLimit) return {};
-        if (reply.endsWith("\r\n")) reply.chop(2);
-        else if (reply.endsWith('\n')) reply.chop(1);
-        return reply;
-    }
 
     bool writeAppearanceImage(const QString& path, const QByteArray& png)
     {
@@ -1844,7 +1801,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const bool canReconfigure = [self canRequestPlaybackReconfiguration];
     const bool liveBitrate = _bitrateMode == BitrateMode::Live;
     const bool bitrateBusy = privacy && privacy->bitrateBusy;
-    const bool hasTarget = privacy && privacy->live && !privacy->target.program.isEmpty();
+    const bool hasTarget = privacy && privacy->live && privacy->target.isValid();
     const auto mode = hasTarget ? privacy->state : AuroraPrivacyState::Unavailable;
     const bool canCheckPrivacy = hasTarget && mode != AuroraPrivacyState::Unsupported;
     const bool privacyWritable = canCheckPrivacy && !privacy->busy && !privacy->displayBusy;
@@ -2050,7 +2007,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         return;
     }
     if (action != AuroraToolbarAction::Disconnect || !privacy || !privacy->live ||
-        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) {
+        !privacy->target.isValid() || _sessionSafetyId.isEmpty()) {
         sendAction(streamWindowId, action);
         return;
     }
@@ -2066,7 +2023,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     QThreadPool::globalInstance()->start([weak, sessionId, windowId] {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        runSessionSafety(*session, sessionId, QStringLiteral("finish"), 1200);
+        runAuroraSessionSafetyCommand(session->target, sessionId, QStringLiteral("finish"), session->live, 1200);
         const auto mainLoop = CFRunLoopGetMain();
         CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
             const auto current = weak.lock();
@@ -2517,7 +2474,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (BOOL)canRequestPlaybackReconfiguration
 {
     // SwitchChannel is also the parent's ability to stop this worker for a safe resume.
-    return privacy && privacy->live && !privacy->target.program.isEmpty() && !_sessionSafetyEnding &&
+    return privacy && privacy->live && privacy->target.isValid() && !_sessionSafetyEnding &&
            qEnvironmentVariableIntValue(Aurora::StreamSession::SwitchChannel) == 1;
 }
 
@@ -2703,7 +2660,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)sendCaptureGainRequest:(int)value
 {
     if (_captureGain.inFlight || _captureGain.unsupported || _sessionSafetyEnding || !privacy || !privacy->live ||
-        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty()) return;
+        !privacy->target.isValid() || _sessionSafetyId.isEmpty()) return;
 
     _captureGain.inFlight = true;
     _captureGain.readDue.reset();
@@ -2715,7 +2672,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     QThreadPool::globalInstance()->start([weak, windowId, sessionId, action, reading, value] {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        const auto reply = runSessionSafety(*session, sessionId, action, AuroraSessionStatusTimeoutMs);
+        const auto reply = runAuroraSessionSafetyCommand(session->target, sessionId, action, session->live,
+                                                         AuroraSessionStatusTimeoutMs);
         const auto gain = Aurora::StreamSession::parseCaptureGain(
             {reply.constData(), static_cast<std::size_t>(reply.size())});
         if (!session->live) return;
@@ -2818,7 +2776,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)requestBitrate:(const AuroraBitrate::Request&)request
 {
     if (!privacy || !privacy->live || privacy->bitrateBusy) return;
-    if (privacy->target.program.isEmpty()) {
+    if (!privacy->target.isValid()) {
         _bitrateMode = BitrateMode::SavedOnly;
         [self updateBitrateControls];
         return;
@@ -3129,7 +3087,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const bool switching = _displaySwitch.active();
     const bool backgroundRead = reading && (switching || _privacyDisplayRefresh.pending() ||
         (privacy && privacy->prepareVideoFormat));
-    if (!privacy || !privacy->live || privacy->target.program.isEmpty() || (!_qtTitle && !backgroundRead && !configuring) ||
+    if (!privacy || !privacy->live || !privacy->target.isValid() || (!_qtTitle && !backgroundRead && !configuring) ||
         _displayProbePending || (privacy->displayBusy && !(reading && switching))) return;
     auto* chrome = _qtTitle ? _qtTitle->rootObject() : nullptr;
     if (selecting && (!_displayState.value(QStringLiteral("canSelect")).toBool() ||
@@ -3248,12 +3206,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)configureSessionSafety
 {
-    if (privacy && !privacy->target.program.isEmpty()) {
-        static const QRegularExpression sessionIdPattern(QStringLiteral(R"(\A[0-9a-f]{32}\z)"));
-        const auto sessionId = privacy->target.environment.value(QStringLiteral("AURORA_STREAM_SAFETY_SESSION"));
-        if (sessionIdPattern.match(sessionId).hasMatch())
-            _sessionSafetyId = sessionId;
-    }
+    if (privacy && privacy->target.isValid())
+        _sessionSafetyId = privacy->target.safetySessionId;
     const Aurora::StreamSession::SafetyState defaults;
     for (const auto& option : AuroraMacSessionSafety::Options) {
         _sessionSafety.insert(QLatin1String(option.value), defaults.*option.confirmedValue);
@@ -3404,7 +3358,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const auto status = QStringLiteral("status");
     const bool reading = action == status;
     if (_sessionSafetyEnding || _sessionSafety.value(busyKey).toBool() || !privacy || !privacy->live ||
-        privacy->target.program.isEmpty() || _sessionSafetyId.isEmpty() || _sessionSafetyReading) return NO;
+        !privacy->target.isValid() || _sessionSafetyId.isEmpty() || _sessionSafetyReading) return NO;
 
     if (reading && !_sessionSafety.value(QStringLiteral("commandAvailable")).toBool()) return NO;
     _sessionSafetyReadDue.reset();
@@ -3419,8 +3373,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     QThreadPool::globalInstance()->start([weak, windowId, sessionId, revision, action, reading, busyKey, messageKey] {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        const auto reply = reading ? runSessionSafety(*session, sessionId, action, AuroraSessionStatusTimeoutMs)
-                                   : runSessionSafety(*session, sessionId, action);
+        const auto reply = runAuroraSessionSafetyCommand(session->target, sessionId, action, session->live,
+                                                         reading ? AuroraSessionStatusTimeoutMs : AuroraSessionCommandTimeoutMs);
         if (!session->live) return;
 
         const auto mainLoop = CFRunLoopGetMain();
@@ -3526,7 +3480,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)requestPrivacy:(AuroraPrivacyOperation)operation
 {
-    if (!privacy || !privacy->live || privacy->target.program.isEmpty() || privacy->busy || privacy->displayBusy) {
+    if (!privacy || !privacy->live || !privacy->target.isValid() || privacy->busy || privacy->displayBusy) {
         return;
     }
     _privacyStatusDue.reset();
@@ -3607,7 +3561,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)requestControlPrivacy:(const QString&)mode
 {
-    if (!privacy || !privacy->live || privacy->target.program.isEmpty() || privacy->busy || privacy->displayBusy ||
+    if (!privacy || !privacy->live || !privacy->target.isValid() || privacy->busy || privacy->displayBusy ||
         privacy->state == AuroraPrivacyState::Unsupported)
         return;
     for (const auto& choice : PrivacyChoices) {

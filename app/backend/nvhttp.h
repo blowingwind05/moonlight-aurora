@@ -7,6 +7,10 @@
 #include <Limelight.h>
 
 #include <QUrl>
+#ifdef AURORA_STREAM_RUNTIME
+#include <QDeadlineTimer>
+#include <functional>
+#endif
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 
@@ -126,6 +130,8 @@ public:
 
 #ifdef AURORA_STREAM_RUNTIME
     bool hasPinnedServerInfo() const { return m_PinnedServerInfo; }
+    QString getAuroraPairedServerInfo(const QSslConfiguration& clientIdentity);
+    void setAuroraPairedControlDeadline(QDeadlineTimer deadline, std::function<bool()> cancelled);
 #endif
 
     static
@@ -204,7 +210,7 @@ public:
                                         const QSslConfiguration& clientIdentity,
                                         int width = 0, int height = 0, int fps = 0);
     QByteArray sendAuroraPrivacyAppearance(const QString& action, const QByteArray& png,
-                                          const QSslConfiguration& clientIdentity);
+                                          const QSslConfiguration& clientIdentity, bool binaryImage = false);
 #endif
 
     static
@@ -215,6 +221,10 @@ public:
     QUrl m_BaseUrlHttps;
 private:
     bool matchesServerCertificate(const QSslCertificate& certificate) const;
+    bool auroraPairedControlStopped() const;
+    QString getServerInfo(NvLogLevel logLevel, bool fastFail, const QSslConfiguration* clientIdentity);
+    QString openConnectionToString(QUrl baseUrl, QString command, QString arguments, int timeoutMs,
+                                   NvLogLevel logLevel, const QSslConfiguration* clientIdentity);
     void
     handleSslErrors(QNetworkReply* reply, const QList<QSslError>& errors);
 
@@ -228,7 +238,8 @@ private:
                    const QSslConfiguration* pinnedPostIdentity = nullptr,
                    bool* pairedNotFound = nullptr,
                    const QByteArray& postData = {},
-                   bool pairedGet = false);
+                   bool pairedGet = false,
+                   const QSslConfiguration* serverInfoIdentity = nullptr);
 
     QNetworkReply* openAuroraPairedPost(const QString& command, const QString& query,
                                       const QSslConfiguration& clientIdentity, qint64 maxBytes,
@@ -239,6 +250,8 @@ private:
     QSslCertificate m_ServerCert;
 #ifdef AURORA_STREAM_RUNTIME
     bool m_PinnedServerInfo = false;
+    QDeadlineTimer m_AuroraControlDeadline{QDeadlineTimer::Forever};
+    std::function<bool()> m_AuroraControlCancelled;
 #endif
     bool m_ExactEndpoint;
 };

@@ -1,10 +1,8 @@
 #pragma once
 
-#include <QStringList>
-
 #include <QByteArray>
-#include <QProcessEnvironment>
 #include <QString>
+#include <QStringList>
 
 #include <atomic>
 #include <functional>
@@ -14,6 +12,7 @@ class NvAddress;
 namespace AuroraBitrate { struct Request; }
 
 inline constexpr int AuroraSessionStatusTimeoutMs = 2500;
+inline constexpr int AuroraSessionCommandTimeoutMs = 8000;
 
 enum class AuroraPrivacyOperation {
     Status,
@@ -33,11 +32,11 @@ enum class AuroraPrivacyState {
 };
 
 struct AuroraPrivacyTarget {
-    QString program;
-    QString workingDirectory;
     QString endpoint;
     QString uuid;
-    QProcessEnvironment environment;
+    QString safetySessionId;
+
+    bool isValid() const { return !endpoint.isEmpty() && !uuid.isEmpty(); }
 };
 
 AuroraPrivacyTarget makeAuroraPrivacyTarget(const NvAddress& address, int httpsPort,
@@ -62,6 +61,9 @@ AuroraPrivacyAppearanceReply runAuroraPrivacyAppearance(const AuroraPrivacyTarge
 
 QByteArray runAuroraDisplayCommand(const AuroraPrivacyTarget& target, const QString& operation, const QString& id,
                                    const std::atomic<bool>& live, const QStringList& parameters = {});
+
+QByteArray runAuroraSessionSafetyCommand(const AuroraPrivacyTarget& target, const QString& sessionId,
+                                        const QString& action, const std::atomic<bool>& live, int timeoutMs = AuroraSessionCommandTimeoutMs);
 
 struct AuroraSessionPrivacy {
     explicit AuroraSessionPrivacy(AuroraPrivacyTarget target) : target(std::move(target)) {}

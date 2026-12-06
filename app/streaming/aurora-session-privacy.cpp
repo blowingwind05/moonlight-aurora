@@ -1,52 +1,42 @@
 #include "aurora-session-privacy.h"
 #include "../AuroraStreamEntry.h"
 #include "../backend/aurora-bitrate.h"
+#include "../backend/aurora-paired-control.h"
 #include "../backend/nvaddress.h"
 #include "../qt-session/AuroraPrivacyArtwork.h"
 
-#include <QCoreApplication>
-#include <QDir>
-#include <QEventLoop>
+#include <QBuffer>
+#include <QDeadlineTimer>
 #include <QFileInfo>
 #include <QHostAddress>
-#include <QProcess>
+#include <QImageReader>
 #include <QRegularExpression>
-#include <QStringList>
-#include <QTimer>
 
 AuroraPrivacyTarget makeAuroraPrivacyTarget(const NvAddress& address, int httpsPort,
                                            const QString& uuid, bool hasPinnedCertificate)
 {
-    const auto program = QCoreApplication::applicationFilePath();
-    const QFileInfo programInfo(program);
     const QHostAddress host(address.address());
-    const QRegularExpression uuidPattern(QStringLiteral(
+    static const QRegularExpression uuidPattern(QStringLiteral(
         R"(\A[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\z)"));
-    if (!hasPinnedCertificate || programInfo.completeBaseName() != QStringLiteral("AuroraStream") ||
-        !programInfo.isAbsolute() || !programInfo.isExecutable() ||
-        !uuidPattern.match(uuid).hasMatch() || host.isNull() || !host.scopeId().isEmpty() ||
-        httpsPort <= 0 || httpsPort != address.port() + DEFAULT_HTTPS_PORT - DEFAULT_HTTP_PORT) {
+    if (!hasPinnedCertificate || !uuidPattern.match(uuid).hasMatch() || host.isNull() ||
+        !host.scopeId().isEmpty() || !address.port() || httpsPort <= 0 || httpsPort > 65535 ||
+        httpsPort != address.port() + DEFAULT_HTTPS_PORT - DEFAULT_HTTP_PORT) {
         return {};
     }
 
-    auto environment = QProcessEnvironment::systemEnvironment();
-    const auto relayPortKey = QStringLiteral("AURORA_GAMESTREAM_RELAY_BASE");
-    const auto relayHostKey = QStringLiteral("AURORA_GAMESTREAM_HOST_UUID");
+    constexpr auto relayHostKey = "AURORA_GAMESTREAM_HOST_UUID";
     const int relayPort = auroraGameStreamRelayBase();
-    const auto relayHost = environment.value(relayHostKey);
-    if (relayPort < 0 || (relayPort == 0 && environment.contains(relayHostKey)) ||
+    const auto relayHost = qEnvironmentVariable(relayHostKey);
+    if (relayPort < 0 || (relayPort == 0 && qEnvironmentVariableIsSet(relayHostKey)) ||
         (relayPort > 0 && (address != NvAddress(QStringLiteral("127.0.0.1"), static_cast<uint16_t>(relayPort)) ||
                           uuid.compare(relayHost, Qt::CaseInsensitive) != 0))) {
         return {};
     }
 
-    environment.remove(relayPortKey);
-    environment.remove(relayHostKey);
-    if (relayPort > 0) {
-        environment.insert(relayPortKey, QString::number(relayPort));
-        environment.insert(relayHostKey, relayHost);
-    }
-    return {program, QDir::currentPath(), NvAddress(host, address.port()).toString(), uuid, environment};
+    static const QRegularExpression safetyIdPattern(QStringLiteral(R"(\A[0-9a-f]{32}\z)"));
+    const auto safetySessionId = qEnvironmentVariable("AURORA_STREAM_SAFETY_SESSION");
+    return {NvAddress(host, address.port()).toString(), uuid,
+            safetyIdPattern.match(safetySessionId).hasMatch() ? safetySessionId : QString()};
 }
 
 struct SessionCommandOutcome {
@@ -54,86 +44,27 @@ struct SessionCommandOutcome {
     int exitCode = -1;
 };
 
-static constexpr int SessionCommandTimeoutMs = 8000;
 static constexpr int PrivacyStatusTimeoutMs = 4000;
 
 static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, const QString& command,
                                           const QStringList& options, int maxOutput, const std::atomic<bool>& live,
-                                          int timeoutMs = SessionCommandTimeoutMs, const std::atomic<bool>* editorLive = nullptr,
-                                          SessionCommandOutcome* outcome = nullptr)
+                                          int timeoutMs = AuroraSessionCommandTimeoutMs, const std::atomic<bool>* editorLive = nullptr,
+                                          SessionCommandOutcome* outcome = nullptr, bool binaryImage = false)
 {
-    const auto canRun = [&] { return live && (!editorLive || *editorLive); };
-    if (!canRun() || target.program.isEmpty()) {
-        return {};
-    }
+    const auto cancelled = [&] { return !live || (editorLive && !*editorLive); };
+    if (cancelled() || !target.isValid()) return {};
 
-    QProcess child;
-    child.setProgram(target.program);
-    child.setWorkingDirectory(target.workingDirectory);
-    child.setProcessEnvironment(target.environment);
-    child.setStandardInputFile(QProcess::nullDevice());
-    child.setStandardErrorFile(QProcess::nullDevice());
-    child.setArguments(QStringList{QStringLiteral("--aurora-runtime"), command, target.endpoint, target.uuid} +
-                       options);
+    const QDeadlineTimer deadline(timeoutMs, Qt::PreciseTimer);
+    if (outcome) outcome->started = true;
+    auto result = runAuroraPairedControl(QStringList{command, target.endpoint, target.uuid} + options,
+                                         binaryImage, deadline, cancelled);
+    if (deadline.hasExpired() || cancelled()) return {};
+    if (outcome) outcome->exitCode = result.exitCode;
+    auto output = std::move(result.output);
+    if (result.exitCode != 0 || output.size() > maxOutput) return {};
+    if (binaryImage && output.startsWith("png\n")) return output;
+    if (output.contains('\0')) return {};
 
-    QEventLoop loop;
-    QTimer timeout;
-    timeout.setSingleShot(true);
-    QTimer cancellation;
-    QByteArray output;
-    bool completed = false;
-    bool invalid = false;
-    auto readOutput = [&]() {
-        if (!invalid)
-            output += child.read(maxOutput + 1 - output.size());
-        if (output.size() > maxOutput) {
-            invalid = true;
-            loop.quit();
-        }
-    };
-
-    QObject::connect(&child, &QProcess::readyReadStandardOutput, &loop, readOutput);
-    QObject::connect(&child, &QProcess::started, &loop, [&] {
-        if (outcome) outcome->started = true;
-    });
-    QObject::connect(&child, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), &loop,
-                     [&](int, QProcess::ExitStatus) {
-        completed = true;
-        loop.quit();
-    });
-    QObject::connect(&child, &QProcess::errorOccurred, &loop, [&](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            invalid = true;
-            loop.quit();
-        }
-    });
-    QObject::connect(&timeout, &QTimer::timeout, &loop, [&]() {
-        invalid = true;
-        loop.quit();
-    });
-    QObject::connect(&cancellation, &QTimer::timeout, &loop, [&]() {
-        if (!canRun()) {
-            loop.quit();
-        }
-    });
-
-    // This event loop runs only in the worker. SDL owns the AppKit thread during streaming.
-    timeout.start(timeoutMs);
-    cancellation.start(80);
-    child.start();
-    if (!completed && !invalid && canRun()) {
-        loop.exec();
-    }
-    if (!completed) {
-        child.kill();
-        child.waitForFinished(300);
-    }
-    readOutput();
-    if (outcome && completed && !invalid && child.exitStatus() == QProcess::NormalExit)
-        outcome->exitCode = child.exitCode();
-    if (!canRun() || !completed || invalid || child.exitStatus() != QProcess::NormalExit || child.exitCode() != 0) {
-        return {};
-    }
     if (output.endsWith("\r\n")) {
         output.chop(2);
     } else if (output.endsWith('\n')) {
@@ -155,10 +86,17 @@ QByteArray runAuroraDisplayCommand(const AuroraPrivacyTarget& target, const QStr
     return runAuroraSessionCommand(target, QStringLiteral("display-control"), options, 8194, live);
 }
 
+QByteArray runAuroraSessionSafetyCommand(const AuroraPrivacyTarget& target, const QString& sessionId,
+                                        const QString& action, const std::atomic<bool>& live, int timeoutMs)
+{
+    if (sessionId.isEmpty() || sessionId != target.safetySessionId) return {};
+    return runAuroraSessionCommand(target, QStringLiteral("session-safety"), {sessionId, action}, 64, live, timeoutMs);
+}
+
 AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, AuroraPrivacyOperation operation,
                                           const std::atomic<bool>& live)
 {
-    if (!live || target.program.isEmpty()) {
+    if (!live || !target.isValid()) {
         return AuroraPrivacyState::Unavailable;
     }
 
@@ -171,7 +109,7 @@ AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, Au
     }
     const auto output = runAuroraSessionCommand(target, QStringLiteral("privacy"),
         {QString::fromLatin1(verb)}, 16, live,
-        operation == AuroraPrivacyOperation::Status ? PrivacyStatusTimeoutMs : SessionCommandTimeoutMs);
+        operation == AuroraPrivacyOperation::Status ? PrivacyStatusTimeoutMs : AuroraSessionCommandTimeoutMs);
     if (output == "on") return AuroraPrivacyState::On;
     if (output == "off") return AuroraPrivacyState::Off;
     if (output == "display-off") return AuroraPrivacyState::DisplayOff;
@@ -192,7 +130,7 @@ QByteArray runAuroraBitrateCommand(const AuroraPrivacyTarget& target, const Auro
         options = QStringList{QStringLiteral("set"), QString::fromLatin1(request.session),
                               QString::fromLatin1(request.kbps), QString::number(request.revision)};
     }
-    // The paired helper calls NvHTTP::sendAuroraBitrate and prints one validated line.
+    // Keep bitrate replies bound to the requested session and revision.
     const auto output = runAuroraSessionCommand(target, QStringLiteral("bitrate"),
         options, AuroraBitrate::MaxReplyBytes + 2, live);
     return AuroraBitrate::validatedLine(request, output);
@@ -218,19 +156,18 @@ AuroraPrivacyAppearanceReply runAuroraPrivacyAppearance(const AuroraPrivacyTarge
         break;
     }
 
-    constexpr int maxImageLine = 6 + 4 * ((AuroraPrivacyArtwork::MaxEncodedBytes + 2) / 3);
+    constexpr int maxImageReply = 4 + AuroraPrivacyArtwork::MaxEncodedBytes;
     SessionCommandOutcome outcome;
     // The appearance HTTP command allows 10 seconds for the request itself.
     const auto reply = runAuroraSessionCommand(target, QStringLiteral("privacy-appearance"), args,
-        (read ? maxImageLine : 16) + 2, sessionLive, 20000, &editorLive, &outcome);
+        read ? maxImageReply : 18, sessionLive, 20000, &editorLive, &outcome, read);
     if (reply == "unsupported") return {State::Unsupported, {}};
     if (!read && reply == "saved") return {State::Saved, {}};
     if (!read && reply == "saved-live") return {State::SavedLive, {}};
     if (read && reply == "default") return {State::Default, {}};
-    if (read && reply.startsWith("image=")) {
-        const auto payload = reply.mid(6);
-        const auto png = QByteArray::fromBase64(payload, QByteArray::AbortOnBase64DecodingErrors);
-        if (png.isEmpty() || png.size() > AuroraPrivacyArtwork::MaxEncodedBytes || png.toBase64() != payload ||
+    if (read && reply.startsWith("png\n")) {
+        const auto png = reply.mid(4);
+        if (png.size() > AuroraPrivacyArtwork::MaxEncodedBytes ||
             !png.startsWith(QByteArray::fromHex("89504e470d0a1a0a"))) return {};
         QBuffer buffer;
         buffer.setData(png);
@@ -241,7 +178,7 @@ AuroraPrivacyAppearanceReply runAuroraPrivacyAppearance(const AuroraPrivacyTarge
             reader.read().isNull()) return {};
         return {State::Image, png};
     }
-    // The paired command uses the same exit status for a rejected request and
+    // The paired control uses the same exit status for a rejected request and
     // a lost response after submission. Only its preflight exits are definitive.
     if (!read && outcome.started && outcome.exitCode != 2 && outcome.exitCode != 3 && outcome.exitCode != 5)
         return {State::Unconfirmed, {}};

@@ -16,6 +16,9 @@
 #include <QtNetwork/QNetworkReply>
 #include <QEventLoop>
 #include <QTimer>
+#include <algorithm>
+#include <limits>
+#include <utility>
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
 #include <QThread>
 #endif
@@ -62,6 +65,8 @@ NvHTTP::NvHTTP(NvAddress address, uint16_t httpsPort, QSslCertificate serverCert
         connect(&m_Nam, &QNetworkAccessManager::encrypted, this, [this](QNetworkReply* reply) {
             if (!matchesServerCertificate(reply->sslConfiguration().peerCertificate())) {
                 reply->setProperty("auroraCertificateMismatch", true);
+                reply->abort();
+            } else if (auroraPairedControlStopped()) {
                 reply->abort();
             }
         });
@@ -197,6 +202,35 @@ NvHTTP::getCurrentGame(QString serverInfo)
 QString
 NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail)
 {
+    return getServerInfo(logLevel, fastFail, nullptr);
+}
+
+#ifdef AURORA_STREAM_RUNTIME
+QString NvHTTP::getAuroraPairedServerInfo(const QSslConfiguration& clientIdentity)
+{
+    if (!m_ExactEndpoint || (m_ServerCert.isNull() && !hasAuthenticatedHostFingerprint()) || !httpsPort())
+        throw GfeHttpResponseException(400, "Invalid Aurora paired endpoint");
+    return getServerInfo(NVLL_NONE, true, &clientIdentity);
+}
+
+void NvHTTP::setAuroraPairedControlDeadline(QDeadlineTimer deadline, std::function<bool()> cancelled)
+{
+    m_AuroraControlDeadline = deadline;
+    m_AuroraControlCancelled = std::move(cancelled);
+}
+#endif
+
+bool NvHTTP::auroraPairedControlStopped() const
+{
+#ifdef AURORA_STREAM_RUNTIME
+    return m_AuroraControlDeadline.hasExpired() || (m_AuroraControlCancelled && m_AuroraControlCancelled());
+#else
+    return false;
+#endif
+}
+
+QString NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail, const QSslConfiguration* clientIdentity)
+{
 #ifdef AURORA_STREAM_RUNTIME
     m_PinnedServerInfo = false;
 #endif
@@ -213,7 +247,8 @@ NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail)
                                                 "serverinfo",
                                                 nullptr,
                                                 fastFail ? FAST_FAIL_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
-                                                logLevel);
+                                                logLevel,
+                                                clientIdentity);
             // Throws if the request failed
             verifyResponseStatus(serverInfo);
 #ifdef AURORA_STREAM_RUNTIME
@@ -587,7 +622,7 @@ QByteArray NvHTTP::sendAuroraDisplayControl(const QString& action, const QString
 }
 
 QByteArray NvHTTP::sendAuroraPrivacyAppearance(const QString& action, const QByteArray& png,
-                                              const QSslConfiguration& clientIdentity)
+                                              const QSslConfiguration& clientIdentity, bool binaryImage)
 {
     const bool read = action == "read";
     const bool save = action == "save";
@@ -613,6 +648,8 @@ QByteArray NvHTTP::sendAuroraPrivacyAppearance(const QString& action, const QByt
     if (read && status == 200 && reply->header(QNetworkRequest::ContentTypeHeader).toString() == "image/png") {
         const auto image = reply->read(limit + 1);
         if (image.size() <= limit && image.startsWith(QByteArray::fromHex("89504e470d0a1a0a"))) {
+            if (binaryImage)
+                return QByteArrayLiteral("png\n") + image;
             return QByteArrayLiteral("image=") + image.toBase64();
         }
     }
@@ -750,7 +787,14 @@ NvHTTP::openConnectionToString(QUrl baseUrl,
                                int timeoutMs,
                                NvLogLevel logLevel)
 {
-    QNetworkReply* reply = openConnection(baseUrl, command, arguments, timeoutMs, logLevel);
+    return openConnectionToString(baseUrl, command, arguments, timeoutMs, logLevel, nullptr);
+}
+
+QString NvHTTP::openConnectionToString(QUrl baseUrl, QString command, QString arguments, int timeoutMs,
+                                      NvLogLevel logLevel, const QSslConfiguration* clientIdentity)
+{
+    QNetworkReply* reply = openConnection(baseUrl, command, arguments, timeoutMs, logLevel,
+                                         0, nullptr, nullptr, {}, false, clientIdentity);
     QString ret;
 
     QTextStream stream(reply);
@@ -777,7 +821,8 @@ NvHTTP::openConnection(QUrl baseUrl,
                        const QSslConfiguration* pinnedPostIdentity,
                        bool* pairedNotFound,
                        const QByteArray& postData,
-                       bool pairedGet)
+                       bool pairedGet,
+                       const QSslConfiguration* serverInfoIdentity)
 {
     // Port must be set
     Q_ASSERT(baseUrl.port(0) != 0);
@@ -833,7 +878,7 @@ NvHTTP::openConnection(QUrl baseUrl,
         }
         m_Nam.clearConnectionCache();
     } else {
-        request.setSslConfiguration(IdentityManager::get()->getSslConfig());
+        request.setSslConfiguration(serverInfoIdentity ? *serverInfoIdentity : IdentityManager::get()->getSslConfig());
     }
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -849,13 +894,23 @@ NvHTTP::openConnection(QUrl baseUrl,
     QT_WARNING_POP
 #endif
 
+    if (auroraPairedControlStopped())
+        throw QtNetworkReplyException(QNetworkReply::OperationCanceledError, "Aurora paired control cancelled");
+#ifdef AURORA_STREAM_RUNTIME
+    const auto remainingMs = m_AuroraControlDeadline.remainingTime();
+    if (remainingMs == 0)
+        throw QtNetworkReplyException(QNetworkReply::TimeoutError, "Aurora paired control deadline expired");
+    if (remainingMs > 0 && (!timeoutMs || remainingMs < timeoutMs))
+        timeoutMs = static_cast<int>((std::min)(remainingMs, qint64((std::numeric_limits<int>::max)())));
+#endif
     QNetworkReply* reply = pinnedPostIdentity && !pairedGet ? m_Nam.post(request, postData) : m_Nam.get(request);
     if (pinnedPostIdentity) {
         reply->setReadBufferSize(maxBytes + 1);
         connect(reply, &QNetworkReply::encrypted, reply, [this, reply, handshakeSeen = false]() mutable {
             // Qt emits this before writing the HTTP request. Do not resend a paired POST
             // on a new connection if the response was interrupted.
-            if (handshakeSeen || reply->sslConfiguration().peerCertificate() != m_ServerCert) {
+            if (handshakeSeen || reply->sslConfiguration().peerCertificate() != m_ServerCert ||
+                    auroraPairedControlStopped()) {
                 reply->abort();
             }
             handshakeSeen = true;
@@ -885,6 +940,15 @@ NvHTTP::openConnection(QUrl baseUrl,
     }
     connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
+#ifdef AURORA_STREAM_RUNTIME
+    QTimer controlCancelPoll;
+    if (m_AuroraControlCancelled) {
+        connect(&controlCancelPoll, &QTimer::timeout, &loop, [this, &loop]() {
+            if (auroraPairedControlStopped()) loop.quit();
+        });
+        controlCancelPoll.start(25);
+    }
+#endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
     // The native connection window can cancel while the worker awaits /launch or /resume.
     QTimer cancelTimer;
@@ -915,6 +979,11 @@ NvHTTP::openConnection(QUrl baseUrl,
     // We must clear out cached authentication and connections or
     // GFE will puke next time
     m_Nam.clearAccessCache();
+
+    if (auroraPairedControlStopped()) {
+        delete reply;
+        throw QtNetworkReplyException(QNetworkReply::OperationCanceledError, "Aurora paired control cancelled");
+    }
 
     if (m_ExactEndpoint && reply->property("auroraCertificateMismatch").toBool()) {
         delete reply;
