@@ -179,6 +179,7 @@ void Session::updateAuroraDisplayCallbacks()
     };
 
     m_AuroraPrivacy->pauseDisplayInput = {};
+    m_AuroraPrivacy->prepareVideoFormat = {};
     m_AuroraPrivacy->presentDisplayAfter = {};
     m_AuroraPrivacy->releaseDisplayInput = {};
     if (!m_AuroraDisplayThread || !m_AuroraDisplayOffered || m_AuroraPrivacy->target.program.isEmpty()) return;
@@ -190,6 +191,9 @@ void Session::updateAuroraDisplayCallbacks()
     }
     if (!m_VideoDecoder || !m_VideoDecoder->canConfirmAuroraPresentation()) return;
     m_AuroraPrivacy->pauseDisplayInput = [current] { return current() && pauseAuroraDisplayInput(); };
+    m_AuroraPrivacy->prepareVideoFormat = [current](int width, int height, int fps) {
+        return current() && prepareAuroraVideoFormat(width, height, fps);
+    };
     m_AuroraPrivacy->presentDisplayAfter = [current](quint32 generation, quint32 frame) {
         return current() && queueAuroraDisplayBarrier(generation, frame);
     };

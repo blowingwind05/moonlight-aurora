@@ -201,7 +201,8 @@ public:
                                        const QSslConfiguration& clientIdentity);
     QByteArray sendAuroraBitrate(const AuroraBitrate::Request& request, const QSslConfiguration& clientIdentity);
     QByteArray sendAuroraDisplayControl(const QString& action, const QString& id,
-                                        const QSslConfiguration& clientIdentity);
+                                        const QSslConfiguration& clientIdentity,
+                                        int width = 0, int height = 0, int fps = 0);
     QByteArray sendAuroraPrivacyAppearance(const QString& action, const QByteArray& png,
                                           const QSslConfiguration& clientIdentity);
 #endif

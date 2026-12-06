@@ -556,14 +556,16 @@ QByteArray NvHTTP::sendAuroraPrivacy(const QString& action, const QSslConfigurat
 
 #ifdef AURORA_STREAM_RUNTIME
 QByteArray NvHTTP::sendAuroraDisplayControl(const QString& action, const QString& id,
-                                          const QSslConfiguration& clientIdentity)
+                                          const QSslConfiguration& clientIdentity, int width, int height, int fps)
 {
     constexpr qint64 maxResponse = 8192;
     bool notFound = false;
     const auto operation = QStringLiteral("operation=") + action;
     const bool createsWithId = action == QLatin1String("create") && !id.isEmpty();
-    const auto query = operation + (id.isEmpty() ? QString() :
+    auto query = operation + (id.isEmpty() ? QString() :
         (createsWithId ? QStringLiteral("&request=") : QStringLiteral("&id=")) + id);
+    if (action == QLatin1String("configure"))
+        query += QStringLiteral("&width=%1&height=%2&fps=%3").arg(width).arg(height).arg(fps);
     QScopedPointer<QNetworkReply> reply(openAuroraPairedPost(createsWithId
         ? QStringLiteral("aurora-session-displays-v2") : QStringLiteral("aurora-session-displays"),
         query, clientIdentity, maxResponse, &notFound));

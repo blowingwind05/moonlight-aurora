@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QStringList>
+
 #include <QByteArray>
 #include <QProcessEnvironment>
 #include <QString>
@@ -59,7 +61,7 @@ AuroraPrivacyAppearanceReply runAuroraPrivacyAppearance(const AuroraPrivacyTarge
     const std::atomic<bool>& sessionLive, const std::atomic<bool>& editorLive);
 
 QByteArray runAuroraDisplayCommand(const AuroraPrivacyTarget& target, const QString& operation, const QString& id,
-                                   const std::atomic<bool>& live);
+                                   const std::atomic<bool>& live, const QStringList& parameters = {});
 
 struct AuroraSessionPrivacy {
     explicit AuroraSessionPrivacy(AuroraPrivacyTarget target) : target(std::move(target)) {}
@@ -77,6 +79,7 @@ struct AuroraSessionPrivacy {
 
     // Installed by the live SDL worker, used only from its owner thread.
     std::function<bool()> pauseDisplayInput;
+    std::function<bool(int, int, int)> prepareVideoFormat;
     std::function<bool(quint32, quint32)> presentDisplayAfter;
     std::function<void()> releaseDisplayInput;
 

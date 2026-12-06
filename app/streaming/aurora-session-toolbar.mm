@@ -971,6 +971,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     NSTitlebarAccessoryViewController* _qtTitleSpacer;
     QVariantMap _displayState;
     AuroraDisplayControls::DisplaySwitch _displaySwitch;
+    QString _formatSettingKey;
+    QString _formatSettingValue;
     AuroraDisplayControls::PrivacyDisplayRefresh _privacyDisplayRefresh;
     QElapsedTimer _lastDisplayProbe;
     int _displayProbeCount;
@@ -991,6 +993,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     NSTextField* _reconfigurationFeedback;
     QString _reconfigurationMessage;
     bool _reconfigurationRequested;
+    bool _formatRecoveryRequested;
     BitrateMode _bitrateMode;
     Aurora::StreamSession::SafetyReadBackoff _bitrateStatusBackoff;
     std::optional<QDeadlineTimer> _bitrateStatusDue;
@@ -1009,6 +1012,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     BOOL _nativeFullscreenTransition;
     BOOL _sdlFullscreenRequest;
     NSSize _videoAspect;
+    int _encodedWidth;
+    int _encodedHeight;
 }
 - (instancetype)initWithWindow:(NSWindow*)window deviceName:(NSString*)name connecting:(BOOL)connecting;
 - (void)setConnectionFailed:(BOOL)failed cancelTarget:(id)target cancelAction:(SEL)action;
@@ -1060,6 +1065,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)updateBitrateControls;
 - (BOOL)canRequestPlaybackReconfiguration;
 - (void)requestPlaybackReconfiguration:(NSString*)value forKey:(NSString*)key;
+- (BOOL)tryVideoFormat:(NSString*)value forKey:(NSString*)key;
+- (BOOL)requestPlaybackReconnect:(NSString*)value forKey:(NSString*)key;
 - (void)playbackReconfigurationDenied;
 - (void)confirmInputSetting:(AuroraToolbarAction)action enabled:(BOOL)enabled;
 - (void)requestBitrateReconfiguration:(int)kbps;
@@ -1079,6 +1086,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (BOOL)displaySwitchPending;
 - (BOOL)displayQueryPending;
 - (void)finishDisplaySwitch:(const QString&)message uncertain:(BOOL)uncertain;
+- (void)finishDisplaySwitch:(const QString&)message uncertain:(BOOL)uncertain applied:(BOOL)applied fallback:(BOOL)fallback;
 - (void)requestDisplay:(const QString&)operation id:(const QString&)id;
 - (void)showDisplaysFrom:(const QRectF&)rect;
 - (void)selectDisplayFromMenu:(NSMenuItem*)sender;
@@ -1666,6 +1674,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)setVideoWidth:(int)width height:(int)height fullscreen:(BOOL)fullscreen
 {
     if (!_lastImmersiveForPreference) _lastImmersiveForPreference = bool(_immersiveFullscreen);
+    _encodedWidth = width;
+    _encodedHeight = height;
     _videoAspect = width > 0 && height > 0 ? NSMakeSize(static_cast<CGFloat>(width) / height, 1) : NSZeroSize;
     // Constrain the video content, leaving titlebar sizing and drag behavior to AppKit.
     if (![self fullscreenTransitioning]) [self updateVideoAspectConstraint:!fullscreen && !_nativeFullscreen];
@@ -1884,9 +1894,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
     const QVariantMap state{
         {QStringLiteral("preferences"), preferences},
-        {QStringLiteral("settingsWritable"), _preferences != nil && !_reconfigurationRequested},
+        {QStringLiteral("settingsWritable"), _preferences != nil && !_reconfigurationRequested && _formatSettingKey.isEmpty()},
         {QStringLiteral("inputWritable"), _preferences != nil && !_sessionSafetyEnding},
-        {QStringLiteral("bitrateWritable"), !bitrateBusy && !_reconfigurationRequested &&
+        {QStringLiteral("bitrateWritable"), !bitrateBusy && !_reconfigurationRequested && _formatSettingKey.isEmpty() &&
             (liveBitrate || (_preferences && _bitrateMode != BitrateMode::Unchecked))},
         {QStringLiteral("bitrateMaximum"), canReconfigure || !_bitrateMaximumKbps
             ? AuroraBitrate::MaxKbps : _bitrateMaximumKbps},
@@ -2107,7 +2117,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         case 1: {
             choice(@"分辨率", @"resolution", @[@"跟随被控端", @"720p", @"1080p", @"1440p", @"4K"],
                    @[@"host", @"1280x720", @"1920x1080", @"2560x1440", @"3840x2160"]);
-            choice(@"帧率", @"fps", @[@"30 FPS", @"60 FPS"], @[@"30", @"60"]);
+            choice(@"帧率", @"fps", @[@"30 FPS", @"60 FPS", @"120 FPS", @"144 FPS"], @[@"30", @"60", @"120", @"144"]);
             auto* bitrateTitle = label(@"视频码率");
             auto* value = [NSTextField labelWithString:@""];
             value.font = [NSFont systemFontOfSize:12];
@@ -2766,23 +2776,66 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)requestPlaybackReconfiguration:(NSString*)value forKey:(NSString*)key
 {
     if (!key || !value) return;
-    if (_reconfigurationRequested) {
+    if (_reconfigurationRequested || !_formatSettingKey.isEmpty()) {
         [self setControlReconfigurationMessage:@"正在应用设置…"];
         return;
     }
-    if (![self canRequestPlaybackReconfiguration]) {
+    if (![self tryVideoFormat:value forKey:key])
+        [self requestPlaybackReconnect:value forKey:key];
+}
+
+- (BOOL)tryVideoFormat:(NSString*)value forKey:(NSString*)key
+{
+    const bool size = [key isEqualToString:@"resolution"];
+    if ((!size && ![key isEqualToString:@"fps"]) || (size && [value isEqualToString:@"host"]) ||
+        !_displayState.value(QStringLiteral("canConfigure")).toBool() || !privacy || !privacy->prepareVideoFormat ||
+        !privacy->pauseDisplayInput || !privacy->presentDisplayAfter || !privacy->releaseDisplayInput)
+        return NO;
+    const auto id = _displayState.value(QStringLiteral("activeDisplayId")).toString();
+    auto active = AuroraDisplayControls::videoFormat(_displayState);
+    if (!active.width) {
+        active.width = _encodedWidth;
+        active.height = _encodedHeight;
+    }
+    NSString* resolution = size ? value : _preferences[@"resolution"];
+    const int fps = size ? (active.fps ? active.fps : [_preferences[@"fps"] intValue]) : value.intValue;
+    const auto format = AuroraDisplayControls::requestedVideoFormat(resolution ? QString::fromNSString(resolution) : QString(),
+        fps, active);
+    if (id.isEmpty() || !format.valid() || _sessionSafetyEnding)
+        return NO;
+    if (_displayProbePending || _displaySwitch.active() || [self captureGainPending] || !privacy->canKeepApplication()) {
+        [self setControlReconfigurationMessage:@"请等待当前会话操作完成并确认隐私保护已关闭。"];
+        return YES;
+    }
+    if (!privacy->pauseDisplayInput())
+        return NO;
+    if (!privacy->prepareVideoFormat(format.width, format.height, format.fps)) {
+        privacy->releaseDisplayInput();
+        return NO;
+    }
+    _formatSettingKey = QString::fromNSString(key);
+    _formatSettingValue = QString::fromNSString(value);
+    _displaySwitch.begin(id, format);
+    [self requestDisplay:QStringLiteral("configure") id:id];
+    [self setControlReconfigurationMessage:@"正在应用，等待新画面…"];
+    return YES;
+}
+
+- (BOOL)requestPlaybackReconnect:(NSString*)value forKey:(NSString*)key
+{
+    if (!value || !key || ![self canRequestPlaybackReconfiguration]) {
         [self setControlReconfigurationMessage:@"当前无法安全重连，设置未更改"];
-        return;
+        return NO;
     }
     if ([self captureGainPending]) {
         [self setControlReconfigurationMessage:@"请等待当前会话操作完成"];
-        return;
+        return NO;
     }
     if (!privacy->canKeepApplication()) {
         const auto state = privacy->state;
         [self setControlReconfigurationMessage:state == AuroraPrivacyState::Off || state == AuroraPrivacyState::Unsupported
             ? @"请等待当前会话操作完成" : @"请关闭隐私保护并确认状态"];
-        return;
+        return NO;
     }
     const auto line = playbackReconfigurationRecord(QString::fromNSString(key).toUtf8(), QString::fromNSString(value).toUtf8());
     if (!line.isEmpty()) {
@@ -2790,11 +2843,16 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _reconfigurationRequested = std::fwrite(line.constData(), 1, size, stdout) == size && std::fflush(stdout) == 0;
     }
     [self setControlReconfigurationMessage:_reconfigurationRequested ? @"正在应用设置…" : @"请求发送失败，设置未更改"];
+    return _reconfigurationRequested;
 }
 
 - (void)playbackReconfigurationDenied
 {
     if (!std::exchange(_reconfigurationRequested, false)) return;
+    if (std::exchange(_formatRecoveryRequested, false)) {
+        sendAction(streamWindowId, AuroraToolbarAction::Disconnect);
+        return;
+    }
     [self setControlReconfigurationMessage:[self captureGainPending]
         ? @"请等待当前会话操作完成" : @"当前无法安全重连，设置未更改"];
 }
@@ -2947,7 +3005,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)requestControlBitrate:(int)kbps
 {
     if (kbps < AuroraBitrate::MinRequestedKbps || kbps > AuroraBitrate::MaxKbps ||
-        !privacy || !privacy->live || privacy->bitrateBusy || _reconfigurationRequested) return;
+        !privacy || !privacy->live || privacy->bitrateBusy || _reconfigurationRequested || !_formatSettingKey.isEmpty()) return;
     if (_bitrateMode == BitrateMode::Live) {
         if (kbps > _bitrateMaximumKbps && [self canRequestPlaybackReconfiguration]) {
             [self requestBitrateReconfiguration:kbps];
@@ -3229,6 +3287,13 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)finishDisplaySwitch:(const QString&)message uncertain:(BOOL)uncertain
 {
+    [self finishDisplaySwitch:message uncertain:uncertain applied:NO fallback:NO];
+}
+
+- (void)finishDisplaySwitch:(const QString&)message uncertain:(BOOL)uncertain applied:(BOOL)applied fallback:(BOOL)fallback
+{
+    const auto key = std::exchange(_formatSettingKey, {});
+    const auto value = std::exchange(_formatSettingValue, {});
     _displaySwitch.clear();
     if (privacy)
         privacy->displayBusy = false;
@@ -3238,17 +3303,40 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         chrome->setProperty("switchingDisplayId", QString());
         chrome->setProperty("displayActionError", message);
     }
-    if (uncertain || !privacy || !privacy->releaseDisplayInput)
+    if (uncertain || !privacy || !privacy->releaseDisplayInput) {
+        if (!key.isEmpty()) {
+            NSString* previous = _preferences[key.toNSString()];
+            _formatRecoveryRequested = [self requestPlaybackReconnect:previous forKey:key.toNSString()];
+            if (_formatRecoveryRequested) {
+                [self setControlReconfigurationMessage:@"未能确认新画面，正在恢复原设置…"];
+                return;
+            }
+            [self setControlReconfigurationMessage:message.toNSString()];
+        }
         sendAction(streamWindowId, AuroraToolbarAction::Disconnect);
-    else
-        privacy->releaseDisplayInput();
+        return;
+    }
+    privacy->releaseDisplayInput();
+    if (key.isEmpty())
+        return;
+    if (fallback) {
+        [self requestPlaybackReconnect:value.toNSString() forKey:key.toNSString()];
+    } else {
+        if (applied) {
+            [self saveControlValue:value.toNSString() forKey:key.toNSString()];
+            if (_reconfigurationFeedback && _controlCenter.isVisible)
+                [self renderControlCenter];
+        }
+        [self setControlReconfigurationMessage:message.toNSString()];
+    }
 }
 
 - (void)checkDisplays
 {
     if (_displaySwitch.active()) {
         if (_displaySwitch.expired()) {
-            [self finishDisplaySwitch:QStringLiteral("切换显示器超时，串流已结束。") uncertain:YES];
+            [self finishDisplaySwitch:_displaySwitch.format().valid() ? QStringLiteral("未能确认画面设置，串流已结束。") :
+                QStringLiteral("切换显示器超时，串流已结束。") uncertain:YES];
         } else if (!_displayProbePending && _lastDisplayProbe.hasExpired(250)) {
             [self requestDisplay:QStringLiteral("list") id:QString()];
         }
@@ -3259,7 +3347,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             [self requestDisplay:QStringLiteral("list") id:QString()];
         return;
     }
-    if (!_qtTitle || !_qtTitle->isVisible() || !_displayState.isEmpty() ||
+    const bool probingFormat = privacy && privacy->prepareVideoFormat;
+    if ((!probingFormat && (!_qtTitle || !_qtTitle->isVisible())) || !_displayState.isEmpty() ||
         _displayUnsupported || _displayProbePending || _displayProbeCount >= 4) return;
     if (_lastDisplayProbe.isValid() && !_lastDisplayProbe.hasExpired(900)) return;
     [self requestDisplay:QStringLiteral("list") id:QString()];
@@ -3274,9 +3363,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     const bool reading = operation == QLatin1String("list");
     const bool selecting = operation == QLatin1String("select");
+    const bool configuring = operation == QLatin1String("configure");
     const bool switching = _displaySwitch.active();
-    const bool backgroundRead = reading && (switching || _privacyDisplayRefresh.pending());
-    if (!privacy || !privacy->live || privacy->target.program.isEmpty() || (!_qtTitle && !backgroundRead) ||
+    const bool backgroundRead = reading && (switching || _privacyDisplayRefresh.pending() ||
+        (privacy && privacy->prepareVideoFormat));
+    if (!privacy || !privacy->live || privacy->target.program.isEmpty() || (!_qtTitle && !backgroundRead && !configuring) ||
         _displayProbePending || (privacy->displayBusy && !(reading && switching))) return;
     auto* chrome = _qtTitle ? _qtTitle->rootObject() : nullptr;
     if (selecting && (!_displayState.value(QStringLiteral("canSelect")).toBool() ||
@@ -3323,10 +3414,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const auto windowId = streamWindowId;
     const auto token = creating ? QUuid::createUuid().data1 : 0;
     const auto argument = creating ? QString::number(token ? token : 1) : id;
-    QThreadPool::globalInstance()->start([weak, windowId, operation, argument]() {
+    const auto parameters = configuring ? _displaySwitch.format().arguments() : QStringList{};
+    QThreadPool::globalInstance()->start([weak, windowId, operation, argument, parameters]() {
         const auto session = weak.lock();
         if (!session || !session->live) return;
-        const auto response = runAuroraDisplayCommand(session->target, operation, argument, session->live);
+        const auto response = runAuroraDisplayCommand(session->target, operation, argument, session->live, parameters);
         auto snapshot = AuroraDisplayControls::snapshot(response);
         const bool unsupported = response == "unsupported";
         if (!session->live) return;
@@ -3358,11 +3450,16 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             }
             if (current->displayBusy) {
                 using Progress = AuroraDisplayControls::SwitchProgress;
-                const auto progress = toolbar->_displaySwitch.observe(snapshot);
+                const bool configuring = toolbar->_displaySwitch.format().valid();
+                const auto progress = configuring && operation == QLatin1String("configure") && unsupported ?
+                    Progress::Unsupported : toolbar->_displaySwitch.observe(snapshot);
                 if (progress == Progress::Applied) {
-                    [toolbar finishDisplaySwitch:QString() uncertain:NO];
+                    [toolbar finishDisplaySwitch:QString() uncertain:NO applied:YES fallback:NO];
+                } else if (progress == Progress::Unsupported) {
+                    [toolbar finishDisplaySwitch:QString() uncertain:NO applied:NO fallback:YES];
                 } else if (progress == Progress::Rejected) {
-                    [toolbar finishDisplaySwitch:QStringLiteral("被控端未能切换显示器。") uncertain:NO];
+                    [toolbar finishDisplaySwitch:configuring ? QStringLiteral("被控端未接受画面设置。") :
+                        QStringLiteral("被控端未能切换显示器。") uncertain:NO];
                 } else if (progress == Progress::Uncertain) {
                     [toolbar finishDisplaySwitch:QStringLiteral("无法确认鼠标目标，串流已结束。") uncertain:YES];
                 } else if (progress == Progress::Present) {
@@ -3909,6 +4006,7 @@ int serviceAuroraQtChrome(SDL_Window* window, int idleWaitMs)
     [toolbar checkPrivacyStatus];
     [toolbar retryCaptureGainIfDue];
     [toolbar retryBitrateIfDue];
+    [toolbar checkDisplays];
     const auto needsPump = [&] {
         return qtTitleVisible || qtControlsVisible || qtAppearanceVisible ||
             [toolbar displaySwitchPending] || [toolbar displayQueryPending] || [toolbar privacyDisplayRefreshPending] ||
@@ -3922,8 +4020,6 @@ int serviceAuroraQtChrome(SDL_Window* window, int idleWaitMs)
             toolbar = auroraToolbar(nativeWindow(window));
             if (qtTitleVisible)
                 [toolbar checkQtTitleBar];
-            if (qtTitleVisible || [toolbar displaySwitchPending] || [toolbar privacyDisplayRefreshPending])
-                [toolbar checkDisplays];
         }
     }
     if (needsPump())

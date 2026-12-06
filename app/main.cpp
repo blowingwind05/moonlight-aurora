@@ -65,6 +65,7 @@
 #include "backend/computermanager.h"
 #ifdef AURORA_STREAM_RUNTIME
 #include "backend/aurora-bitrate.h"
+#include "qt-session/AuroraDisplayControls.h"
 #include "backend/aurora-client-proof.h"
 #endif
 #include "streaming/session.h"
@@ -402,9 +403,9 @@ static int runAuroraPairedCommand(int argc, char** argv)
               "<status|mute-on|mute-off|restore-on|restore-off|lock-on|lock-off|finish|gain-status|gain-0..100>\n", stderr);
         return 2;
     }
-    if ((displays && argc != 5 && argc != 6) || (!bitrate && !appearance && !displays && !safety && argc != 5)) {
+    if ((displays && argc != 5 && argc != 6 && argc != 9) || (!bitrate && !appearance && !displays && !safety && argc != 5)) {
         fprintf(stderr, "Usage: AuroraStream --aurora-runtime %s <ip:port> <host-uuid> <%s>\n",
-            command, displays ? "list|create [request-id]|select <id>|remove <id>" :
+            command, displays ? "list|create [request-id]|select <id>|remove <id>|configure <id> <width> <height> <fps>" :
             probe ? "sample|access" : privacy ? "status|on|off|display-off" : "restart|shutdown");
         return 2;
     }
@@ -424,11 +425,16 @@ static int runAuroraPairedCommand(int argc, char** argv)
     const bool validAppearance = appearance &&
         ((args.size() == 5 && (action == "read" || action == "reset")) ||
          (args.size() == 6 && action == "save"));
-    const auto displayId = displays && args.size() == 6 ? args[5] : QString();
+    const auto displayId = displays && args.size() >= 6 ? args[5] : QString();
     static const QRegularExpression displayIdPattern(QStringLiteral(R"(\A[1-9][0-9]{0,9}\z)"));
+    const bool validDisplayId = displayIdPattern.match(displayId).hasMatch() && displayId.toUInt() > 0;
+    AuroraDisplayControls::VideoFormat displayFormat;
+    if (displays && args.size() == 9)
+        displayFormat = {args[6].toInt(), args[7].toInt(), args[8].toInt()};
     const bool validDisplay = displays && ((args.size() == 5 && (action == "list" || action == "create")) ||
         (args.size() == 6 && (action == "create" || action == "select" || action == "remove") &&
-         displayIdPattern.match(displayId).hasMatch() && displayId.toUInt() > 0));
+         validDisplayId) || (args.size() == 9 && action == "configure" && validDisplayId &&
+         displayFormat.valid() && args.mid(6) == displayFormat.arguments()));
     const bool probeAccess = probe && action == "access";
     const auto endpoint = QRegularExpression(QStringLiteral(
         R"(\A(?:\[([0-9A-Fa-f:.]+)\]|([0-9]{1,3}(?:\.[0-9]{1,3}){3})):([0-9]{1,5})\z)")).match(args[2]);
@@ -511,7 +517,8 @@ static int runAuroraPairedCommand(int argc, char** argv)
             const auto response = http.sendAuroraSessionSafety(safetySessionId, action, clientIdentity);
             return puts(response.constData()) >= 0 && fflush(stdout) == 0 ? 0 : 4;
         } else if (displays) {
-            const auto response = http.sendAuroraDisplayControl(action, displayId, clientIdentity);
+            const auto response = http.sendAuroraDisplayControl(action, displayId, clientIdentity,
+                displayFormat.width, displayFormat.height, displayFormat.fps);
             return puts(response.constData()) >= 0 && fflush(stdout) == 0 ? 0 : 4;
         } else if (appearance) {
             const auto png = action == "save" ? AuroraPrivacyArtwork::prepare(args[5]) : QByteArray();

@@ -146,11 +146,12 @@ static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, con
 }
 
 QByteArray runAuroraDisplayCommand(const AuroraPrivacyTarget& target, const QString& operation, const QString& id,
-                                   const std::atomic<bool>& live)
+                                   const std::atomic<bool>& live, const QStringList& parameters)
 {
     QStringList options{operation};
     if (!id.isEmpty())
         options.append(id);
+    options.append(parameters);
     return runAuroraSessionCommand(target, QStringLiteral("display-control"), options, 8194, live);
 }
 
