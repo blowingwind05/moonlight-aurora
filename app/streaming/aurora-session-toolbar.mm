@@ -3214,7 +3214,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                 using Progress = AuroraDisplayControls::SwitchProgress;
                 const bool configuring = toolbar->_displaySwitch.format().valid();
                 const auto progress = configuring && operation == QLatin1String("configure") && unsupported ?
-                    Progress::Unsupported : toolbar->_displaySwitch.observe(snapshot);
+                    Progress::Unsupported :
+                    toolbar->_displaySwitch.observe(snapshot, operation == QLatin1String("configure"));
                 if (progress == Progress::Applied) {
                     [toolbar finishDisplaySwitch:QString() uncertain:NO applied:YES fallback:NO];
                 } else if (progress == Progress::Unsupported) {
