@@ -5,12 +5,17 @@
 #include "../backend/nvaddress.h"
 #include "../qt-session/AuroraPrivacyArtwork.h"
 
+#include <QAbstractEventDispatcher>
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QImageReader>
+#include <QProcess>
 #include <QRegularExpression>
+
+#include <algorithm>
 
 AuroraPrivacyTarget makeAuroraPrivacyTarget(const NvAddress& address, int httpsPort,
                                            const QString& uuid, bool hasPinnedCertificate)
@@ -46,23 +51,64 @@ struct SessionCommandOutcome {
 
 static constexpr int PrivacyStatusTimeoutMs = 4000;
 
+static AuroraPairedControlResult runLegacyPairedControl(const QStringList& arguments, bool binaryImage,
+    const QDeadlineTimer& deadline, int maxOutput, const std::function<bool()>& cancelled)
+{
+    const QFileInfo executable(QCoreApplication::applicationFilePath());
+    if (!executable.isAbsolute() || !executable.isExecutable() || executable.fileName() != QLatin1String("AuroraStream"))
+        return {3, {}};
+
+    QProcess child;
+    child.setStandardInputFile(QProcess::nullDevice());
+    child.setStandardErrorFile(QProcess::nullDevice());
+    if (binaryImage) {
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QStringLiteral("AURORA_PRIVACY_APPEARANCE_BINARY"), QStringLiteral("1"));
+        child.setProcessEnvironment(environment);
+    }
+    child.start(executable.absoluteFilePath(), QStringList{QStringLiteral("--aurora-runtime")} + arguments);
+    const auto waitMs = [&] { return static_cast<int>(std::clamp<qint64>(deadline.remainingTime(), 1, 80)); };
+    while (child.state() == QProcess::Starting && !deadline.hasExpired() && !cancelled())
+        child.waitForStarted(waitMs());
+    const bool started = child.state() == QProcess::Running || child.error() != QProcess::FailedToStart;
+    QByteArray output;
+    while (child.state() == QProcess::Running && !deadline.hasExpired() && !cancelled() && output.size() <= maxOutput) {
+        child.waitForReadyRead(waitMs());
+        output += child.readAllStandardOutput();
+    }
+    if (child.state() != QProcess::NotRunning) {
+        child.kill();
+        child.waitForFinished(300);
+        return {started ? -1 : 3, {}};
+    }
+    if (!started) return {3, {}};
+    output += child.readAllStandardOutput();
+    if (child.exitStatus() != QProcess::NormalExit || output.size() > maxOutput)
+        return {-1, {}};
+    return {child.exitCode(), output};
+}
+
 static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, const QString& command,
                                           const QStringList& options, int maxOutput, const std::atomic<bool>& live,
-                                          int timeoutMs = AuroraSessionCommandTimeoutMs, const std::atomic<bool>* editorLive = nullptr,
+                                          int timeoutMs = AuroraSessionCommandTimeoutMs, const std::atomic<bool>* requestLive = nullptr,
                                           SessionCommandOutcome* outcome = nullptr, bool binaryImage = false)
 {
-    const auto cancelled = [&] { return !live || (editorLive && !*editorLive); };
-    if (cancelled() || !target.isValid()) return {};
+    const auto cancelled = [&] { return !live || (requestLive && !*requestLive); };
+    if (cancelled() || !target.isValid() || !QCoreApplication::instance() || QCoreApplication::closingDown()) return {};
 
     const QDeadlineTimer deadline(timeoutMs, Qt::PreciseTimer);
     if (outcome) outcome->started = true;
-    auto result = runAuroraPairedControl(QStringList{command, target.endpoint, target.uuid} + options,
-                                         binaryImage, deadline, cancelled);
+    const auto arguments = QStringList{command, target.endpoint, target.uuid} + options;
+    // Choose the legacy entry before dispatch so a lost response cannot replay a write.
+    auto result = QAbstractEventDispatcher::instance()
+        ? runAuroraPairedControl(arguments, binaryImage, deadline, cancelled)
+        : runLegacyPairedControl(arguments, binaryImage, deadline, maxOutput + 2, cancelled);
     if (deadline.hasExpired() || cancelled()) return {};
     if (outcome) outcome->exitCode = result.exitCode;
     auto output = std::move(result.output);
-    if (result.exitCode != 0 || output.size() > maxOutput) return {};
-    if (binaryImage && output.startsWith("png\n")) return output;
+    if (result.exitCode != 0) return {};
+    if (binaryImage && output.startsWith("png\n"))
+        return output.size() <= maxOutput ? output : QByteArray{};
     if (output.contains('\0')) return {};
 
     if (output.endsWith("\r\n")) {
@@ -70,31 +116,35 @@ static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, con
     } else if (output.endsWith('\n')) {
         output.chop(1);
     }
-    if (output.contains('\r') || output.contains('\n')) {
+    if (output.size() > maxOutput || output.contains('\r') || output.contains('\n')) {
         return {};
     }
     return output;
 }
 
 QByteArray runAuroraDisplayCommand(const AuroraPrivacyTarget& target, const QString& operation, const QString& id,
-                                   const std::atomic<bool>& live, const QStringList& parameters)
+                                   const std::atomic<bool>& live, const QStringList& parameters,
+                                   const std::atomic<bool>* requestLive)
 {
     QStringList options{operation};
     if (!id.isEmpty())
         options.append(id);
     options.append(parameters);
-    return runAuroraSessionCommand(target, QStringLiteral("display-control"), options, 8194, live);
+    return runAuroraSessionCommand(target, QStringLiteral("display-control"), options, 8194, live,
+                                   AuroraSessionCommandTimeoutMs, requestLive);
 }
 
 QByteArray runAuroraSessionSafetyCommand(const AuroraPrivacyTarget& target, const QString& sessionId,
-                                        const QString& action, const std::atomic<bool>& live, int timeoutMs)
+                                        const QString& action, const std::atomic<bool>& live, int timeoutMs,
+                                        const std::atomic<bool>* requestLive)
 {
     if (sessionId.isEmpty() || sessionId != target.safetySessionId) return {};
-    return runAuroraSessionCommand(target, QStringLiteral("session-safety"), {sessionId, action}, 64, live, timeoutMs);
+    return runAuroraSessionCommand(target, QStringLiteral("session-safety"), {sessionId, action}, 64, live,
+                                   timeoutMs, requestLive);
 }
 
 AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, AuroraPrivacyOperation operation,
-                                          const std::atomic<bool>& live)
+                                          const std::atomic<bool>& live, const std::atomic<bool>* requestLive)
 {
     if (!live || !target.isValid()) {
         return AuroraPrivacyState::Unavailable;
@@ -109,7 +159,7 @@ AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, Au
     }
     const auto output = runAuroraSessionCommand(target, QStringLiteral("privacy"),
         {QString::fromLatin1(verb)}, 16, live,
-        operation == AuroraPrivacyOperation::Status ? PrivacyStatusTimeoutMs : AuroraSessionCommandTimeoutMs);
+        operation == AuroraPrivacyOperation::Status ? PrivacyStatusTimeoutMs : AuroraSessionCommandTimeoutMs, requestLive);
     if (output == "on") return AuroraPrivacyState::On;
     if (output == "off") return AuroraPrivacyState::Off;
     if (output == "display-off") return AuroraPrivacyState::DisplayOff;
@@ -119,7 +169,7 @@ AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, Au
 }
 
 QByteArray runAuroraBitrateCommand(const AuroraPrivacyTarget& target, const AuroraBitrate::Request& request,
-                                  const std::atomic<bool>& live)
+                                  const std::atomic<bool>& live, const std::atomic<bool>* requestLive)
 {
     QStringList options{QStringLiteral("status")};
     if (request.setting()) {
@@ -132,7 +182,7 @@ QByteArray runAuroraBitrateCommand(const AuroraPrivacyTarget& target, const Auro
     }
     // Keep bitrate replies bound to the requested session and revision.
     const auto output = runAuroraSessionCommand(target, QStringLiteral("bitrate"),
-        options, AuroraBitrate::MaxReplyBytes + 2, live);
+         options, AuroraBitrate::MaxReplyBytes + 2, live, AuroraSessionCommandTimeoutMs, requestLive);
     return AuroraBitrate::validatedLine(request, output);
 }
 

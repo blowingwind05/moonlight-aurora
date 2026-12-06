@@ -43,9 +43,9 @@ AuroraPrivacyTarget makeAuroraPrivacyTarget(const NvAddress& address, int httpsP
                                            const QString& uuid, bool hasPinnedCertificate);
 
 AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, AuroraPrivacyOperation operation,
-                                          const std::atomic<bool>& live);
+                                          const std::atomic<bool>& live, const std::atomic<bool>* requestLive = nullptr);
 QByteArray runAuroraBitrateCommand(const AuroraPrivacyTarget& target, const AuroraBitrate::Request& request,
-                                  const std::atomic<bool>& live);
+                                  const std::atomic<bool>& live, const std::atomic<bool>* requestLive = nullptr);
 
 enum class AuroraPrivacyAppearanceAction { Read, Reset, Save };
 enum class AuroraPrivacyAppearanceState { Default, Image, Saved, SavedLive, Unsupported, Failed, Unconfirmed };
@@ -60,10 +60,12 @@ AuroraPrivacyAppearanceReply runAuroraPrivacyAppearance(const AuroraPrivacyTarge
     const std::atomic<bool>& sessionLive, const std::atomic<bool>& editorLive);
 
 QByteArray runAuroraDisplayCommand(const AuroraPrivacyTarget& target, const QString& operation, const QString& id,
-                                   const std::atomic<bool>& live, const QStringList& parameters = {});
+                                   const std::atomic<bool>& live, const QStringList& parameters = {},
+                                   const std::atomic<bool>* requestLive = nullptr);
 
 QByteArray runAuroraSessionSafetyCommand(const AuroraPrivacyTarget& target, const QString& sessionId,
-                                        const QString& action, const std::atomic<bool>& live, int timeoutMs = AuroraSessionCommandTimeoutMs);
+                                        const QString& action, const std::atomic<bool>& live,
+                                        int timeoutMs = AuroraSessionCommandTimeoutMs, const std::atomic<bool>* requestLive = nullptr);
 
 struct AuroraSessionPrivacy {
     explicit AuroraSessionPrivacy(AuroraPrivacyTarget target) : target(std::move(target)) {}
@@ -77,17 +79,12 @@ struct AuroraSessionPrivacy {
     bool bitrateBusy = false;
     bool safetyEnding = false;
     bool displayBusy = false;
-    bool changeRejected = false;
 
     // Installed by the live SDL worker, used only from its owner thread.
     std::function<bool()> pauseDisplayInput;
     std::function<bool(int, int, int)> prepareVideoFormat;
     std::function<bool(quint32, quint32)> presentDisplayAfter;
     std::function<void()> releaseDisplayInput;
-
-    bool modeConfirmed() const {
-        return state == AuroraPrivacyState::Off || state == AuroraPrivacyState::On || state == AuroraPrivacyState::DisplayOff;
-    }
 
     bool canKeepApplication() const {
         return live && !busy && !bitrateBusy && !displayBusy && !safetyEnding &&

@@ -194,7 +194,7 @@ void Session::updateAuroraDisplayCallbacks()
     m_AuroraPrivacy->prepareVideoFormat = {};
     m_AuroraPrivacy->presentDisplayAfter = {};
     m_AuroraPrivacy->releaseDisplayInput = {};
-    if (!m_AuroraDisplayThread || !m_AuroraDisplayOffered || m_AuroraPrivacy->target.program.isEmpty()) return;
+    if (!m_AuroraDisplayThread || !m_AuroraDisplayOffered || !m_AuroraPrivacy->target.isValid()) return;
 
     // A renderer reset can temporarily remove presentation support. Keep
     // release available to the UI if it already paused this worker.
@@ -3032,7 +3032,8 @@ DispatchDeferredCleanup:
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
     // The macOS toolbar owns privacy state. Do not resume on another route
     // while an operation is pending or the host's privacy state is uncertain.
-    if (!m_AuroraPrivacy || !m_AuroraPrivacy->canKeepApplication()) {
+    if (!m_AuroraPrivacy || !m_AuroraPrivacy->canKeepApplication() ||
+        auroraSessionCaptureGainPending(m_Window)) {
         m_TransportLost.store(false);
     }
     if (m_AuroraPrivacy) {

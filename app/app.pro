@@ -404,7 +404,14 @@ macx {
                    qt-session/AuroraMacTitleBarView.h qt-session/AuroraMacPrivacyAppearanceView.h
         RESOURCES += qt-session/connection-stage.qrc
         HEADERS += cli/aurora-mac-window.h streaming/aurora-session-toolbar.h streaming/aurora-session-privacy.h \
-                   streaming/aurora-session-toolbar-layout.h
+                   streaming/aurora-session-toolbar-layout.h streaming/aurora-mac-session-transport.h
+        SOURCES += session-control/SessionControlCore.cpp \
+                   session-control/BitrateSessionController.cpp session-control/DisplaySessionController.cpp \
+                   session-control/PrivacySessionController.cpp session-control/SafetySessionController.cpp
+        HEADERS += session-control/SessionControlCore.h session-control/SessionControlTransport.h \
+                   session-control/SessionControlTypes.h session-control/SessionControlText.h \
+                   session-control/BitrateSessionController.h session-control/DisplaySessionController.h \
+                   session-control/PrivacySessionController.h session-control/SafetySessionController.h
         LIBS += -framework CoreFoundation -framework QuartzCore
     }
 
