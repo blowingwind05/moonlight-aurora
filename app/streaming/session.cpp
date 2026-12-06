@@ -199,7 +199,7 @@ void Session::updateAuroraDisplayCallbacks()
     // A renderer reset can temporarily remove presentation support. Keep
     // release available to the UI if it already paused this worker.
     if (auroraDisplayInputPaused() || (m_VideoDecoder && m_VideoDecoder->canConfirmAuroraPresentation())) {
-        m_AuroraPrivacy->releaseDisplayInput = [current] { if (current()) releaseAuroraDisplayInput(); };
+        m_AuroraPrivacy->releaseDisplayInput = [current] { return current() && releaseAuroraDisplayInput(); };
     }
     if (!m_VideoDecoder || !m_VideoDecoder->canConfirmAuroraPresentation()) return;
     m_AuroraPrivacy->pauseDisplayInput = [current] { return current() && pauseAuroraDisplayInput(); };
@@ -2469,7 +2469,11 @@ void Session::execInternal()
                         std::fflush(stdout);
                         break;
                     case Aurora::DisplayControlReader::Command::Present: queueAuroraDisplayBarrier(first, second); break;
-                    case Aurora::DisplayControlReader::Command::Release: releaseAuroraDisplayInput(); break;
+                    case Aurora::DisplayControlReader::Command::Release:
+                        std::puts(releaseAuroraDisplayInput() ? Aurora::StreamSession::DisplayReleased
+                                                            : Aurora::StreamSession::DisplayReleaseDenied);
+                        std::fflush(stdout);
+                        break;
                     case Aurora::DisplayControlReader::Command::PrepareVideoFormat:
                         std::puts(prepareAuroraVideoFormat(first, second, third) ? Aurora::VideoFormatPrepared
                                                                               : Aurora::VideoFormatPrepareDenied);

@@ -148,10 +148,7 @@ public:
                     sent = session_->presentDisplayAfter && session_->presentDisplayAfter(first, second);
                     break;
                 case Command::Release:
-                    if (session_->releaseDisplayInput) {
-                        session_->releaseDisplayInput();
-                        sent = true;
-                    }
+                    sent = session_->releaseDisplayInput && session_->releaseDisplayInput();
                     break;
                 }
             });

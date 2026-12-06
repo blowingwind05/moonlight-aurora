@@ -84,7 +84,7 @@ struct AuroraSessionPrivacy {
     std::function<bool()> pauseDisplayInput;
     std::function<bool(int, int, int)> prepareVideoFormat;
     std::function<bool(quint32, quint32)> presentDisplayAfter;
-    std::function<void()> releaseDisplayInput;
+    std::function<bool()> releaseDisplayInput;
 
     bool canKeepApplication() const {
         return live && !busy && !bitrateBusy && !displayBusy && !safetyEnding &&

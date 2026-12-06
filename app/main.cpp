@@ -20,6 +20,7 @@
 
 #ifdef AURORA_STREAM_RUNTIME
 #include "AuroraStreamEntry.h"
+#include "AuroraStreamSessionProtocol.h"
 #include "qt-session/AuroraPrivacyArtwork.h"
 #endif
 
@@ -101,6 +102,7 @@ static QRegularExpression k_RikeyIdRegex("&rikeyid=[\\d-]+");
 static int s_LogBytesWritten = 0;
 static bool s_LogLimitReached = false;
 static QFile* s_LoggerFile;
+static bool s_MirrorCapturedStderr = false;
 #endif
 
 void logToLoggerStream(QString& message)
@@ -112,6 +114,11 @@ void logToLoggerStream(QString& message)
     message.replace(k_RikeyIdRegex, "&rikeyid=REDACTED");
 
 #ifdef LOG_TO_FILE
+    if (s_MirrorCapturedStderr) {
+        const auto bytes = message.toUtf8();
+        std::fwrite(bytes.constData(), 1, bytes.size(), stderr);
+        std::fflush(stderr);
+    }
     if (s_LogLimitReached) {
         return;
     }
@@ -710,14 +717,22 @@ int main(int argc, char *argv[])
     QDir tempDir(Path::getLogDir());
 
 #ifdef Q_OS_WIN32
-    // Only log to a file if the user didn't redirect stderr somewhere else
-    if (IS_UNSPECIFIED_HANDLE(oldConErr))
+    // Aurora's managed pipe needs the same diagnostics as the local log file.
+    bool auroraCapture = false;
+#ifdef AURORA_STREAM_RUNTIME
+    auroraCapture = operation == AuroraStreamOperation::Stream &&
+        qEnvironmentVariableIntValue(Aurora::StreamSession::StderrCapture) == 1;
+#endif
+    if (IS_UNSPECIFIED_HANDLE(oldConErr) || auroraCapture)
 #endif
     {
         s_LoggerFile = new QFile(tempDir.filePath(QString("Moonlight-%1.log").arg(QDateTime::currentSecsSinceEpoch())));
         if (s_LoggerFile->open(QIODevice::WriteOnly | QIODevice::Text)) {
             QTextStream(stderr) << "Redirecting log output to " << s_LoggerFile->fileName() << Qt::endl;
             s_LoggerStream.setDevice(s_LoggerFile);
+#ifdef Q_OS_WIN32
+            s_MirrorCapturedStderr = auroraCapture;
+#endif
         }
     }
 #endif
