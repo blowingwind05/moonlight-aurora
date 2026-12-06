@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 namespace Aurora {
@@ -17,6 +18,75 @@ inline bool serialAfter(uint32_t value, uint32_t previous)
     const uint32_t distance = value - previous;
     return distance != 0 && distance < 0x80000000u;
 }
+
+inline bool serialAtOrAfter(uint32_t value, uint32_t first)
+{
+    return value == first || serialAfter(value, first);
+}
+
+struct VideoFormat {
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps;
+
+    bool valid() const
+    {
+        return width && width <= 7680 && !(width % 2) &&
+               height && height <= 4320 && !(height % 2) &&
+               (fps == 30 || fps == 60 || fps == 120 || fps == 144);
+    }
+};
+
+inline constexpr char VideoFormatPrepare[] = "aurora-video-format-prepare,";
+inline constexpr char VideoFormatPrepared[] = "aurora-video-format-prepared";
+inline constexpr char VideoFormatPrepareDenied[] = "aurora-video-format-prepare-denied";
+
+class VideoFormatInput {
+public:
+    enum class Decision { Accept, Drop, RequestIdr };
+
+    void initialize(std::optional<uint32_t> firstFrame, int width, int height, bool paused)
+    {
+        firstFrame_ = firstFrame;
+        width_ = width;
+        height_ = height;
+        auto state = State::Open;
+        if (paused) state = State::Paused;
+        else if (firstFrame) state = State::WaitingForIdr;
+        state_.store(state);
+    }
+
+    void pause(bool paused)
+    {
+        state_.store(paused ? State::Paused : State::WaitingForIdr);
+    }
+
+    Decision receive(uint32_t frame, bool idr)
+    {
+        auto state = state_.load();
+        if (state == State::Paused || (firstFrame_ && !serialAtOrAfter(frame, *firstFrame_))) return Decision::Drop;
+        if (state == State::WaitingForIdr) {
+            if (!idr) return Decision::RequestIdr;
+            if (!state_.compare_exchange_strong(state, State::Open)) return Decision::Drop;
+        }
+        if (firstFrame_) firstFrame_ = frame;
+        return Decision::Accept;
+    }
+
+    Decision decoded(int width, int height, bool clean) const
+    {
+        if (state_.load() != State::Open) return Decision::Drop;
+        if (firstFrame_ && (width != width_ || height != height_ || !clean)) return Decision::RequestIdr;
+        return Decision::Accept;
+    }
+
+private:
+    enum class State { Open, Paused, WaitingForIdr };
+    std::atomic<State> state_ {State::Open};
+    std::optional<uint32_t> firstFrame_;
+    int width_ = 0;
+    int height_ = 0;
+};
 
 // Owned by one renderer. Metal callbacks may retain it after that renderer
 // is destroyed, but a replacement renderer has its own presentation record.
@@ -110,11 +180,12 @@ public:
 
     bool pending() const { return pending_; }
     bool sent() const { return sent_; }
+    bool canPrepareVideoFormat() const { return paused_ && !requested_; }
 
     template<class Sender>
     bool service(uint32_t presented, Sender&& send)
     {
-        if (!pending_ || (presented != firstFrame_ && !serialAfter(presented, firstFrame_))) return false;
+        if (!pending_ || !serialAtOrAfter(presented, firstFrame_)) return false;
         if (!send(generation_, presented)) return false;
         pending_ = false;
         sent_ = true;
@@ -132,7 +203,7 @@ private:
 
 class DisplayControlReader {
 public:
-    enum class Command { Pause, Present, Release };
+    enum class Command { Pause, Present, Release, PrepareVideoFormat };
 
     template<class Dispatch>
     void feed(std::string_view bytes, Dispatch&& dispatch)
@@ -170,8 +241,9 @@ private:
         constexpr std::string_view pause = StreamSession::DisplayPause;
         constexpr std::string_view release = StreamSession::DisplayRelease;
         constexpr std::string_view present = StreamSession::DisplayPresent;
-        if (line == pause.substr(0, pause.size() - 1)) dispatch(Command::Pause, 0, 0);
-        else if (line == release.substr(0, release.size() - 1)) dispatch(Command::Release, 0, 0);
+        constexpr std::string_view prepare = VideoFormatPrepare;
+        if (line == pause.substr(0, pause.size() - 1)) dispatch(Command::Pause, 0, 0, 0);
+        else if (line == release.substr(0, release.size() - 1)) dispatch(Command::Release, 0, 0, 0);
         else if (line.substr(0, present.size()) == present) {
             line.remove_prefix(present.size());
             const auto comma = line.find(',');
@@ -179,7 +251,21 @@ private:
             uint32_t frame = 0;
             if (comma != std::string_view::npos && uint32(line.substr(0, comma), generation) &&
                 generation && uint32(line.substr(comma + 1), frame))
-                dispatch(Command::Present, generation, frame);
+                dispatch(Command::Present, generation, frame, 0);
+        } else if (line.substr(0, prepare.size()) == prepare) {
+            line.remove_prefix(prepare.size());
+            VideoFormat format {};
+            const auto widthEnd = line.find(',');
+            if (widthEnd != std::string_view::npos && uint32(line.substr(0, widthEnd), format.width)) {
+                line.remove_prefix(widthEnd + 1);
+                const auto heightEnd = line.find(',');
+                if (heightEnd != std::string_view::npos && uint32(line.substr(0, heightEnd), format.height) &&
+                    uint32(line.substr(heightEnd + 1), format.fps)) {
+                    dispatch(Command::PrepareVideoFormat, format.width, format.height, format.fps);
+                    return;
+                }
+            }
+            dispatch(Command::PrepareVideoFormat, 0, 0, 0);
         }
     }
 

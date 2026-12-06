@@ -115,8 +115,34 @@ bool Session::pauseAuroraDisplayInput()
 bool Session::queueAuroraDisplayBarrier(uint32_t generation, uint32_t firstFrame)
 {
     auto* session = get();
-    return session && session->m_AuroraDisplayThread == SDL_ThreadID() && !session->m_TransportLost &&
-        session->m_AuroraDisplayBarrier.queue(generation, firstFrame);
+    if (!session || session->m_AuroraDisplayThread != SDL_ThreadID() || session->m_TransportLost ||
+        !session->m_AuroraDisplayBarrier.queue(generation, firstFrame)) return false;
+
+    if (session->m_AuroraPreparedVideoFormat) session->m_AuroraVideoFirstFrame = firstFrame;
+    return true;
+}
+
+bool Session::prepareAuroraVideoFormat(uint32_t width, uint32_t height, uint32_t fps)
+{
+    auto* session = get();
+    const Aurora::VideoFormat target {width, height, fps};
+    if (!session || session->m_AuroraDisplayThread != SDL_ThreadID() || session->m_TransportLost ||
+        !session->m_AuroraDisplayOffered || !session->m_AuroraDisplayBarrier.canPrepareVideoFormat() ||
+        session->m_AuroraPreparedVideoFormat || !target.valid() ||
+        !session->m_VideoDecoder || !session->m_VideoDecoder->canConfirmAuroraPresentation()) return false;
+
+    const auto codec = session->m_ActiveVideoFormat;
+    if (codec != VIDEO_FORMAT_H264 && codec != VIDEO_FORMAT_H265 && codec != VIDEO_FORMAT_H265_MAIN10) return false;
+    const auto maximum = session->m_VideoDecoder->getDecoderMaxResolution();
+    if (!maximum.isEmpty() && (int(width) > maximum.width() || int(height) > maximum.height())) return false;
+    if (int(width) == session->m_ActiveVideoWidth && int(height) == session->m_ActiveVideoHeight &&
+        int(fps) == session->m_ActiveVideoFrameRate) return false;
+
+    // Media for the new format can arrive before the host reports its first frame.
+    // Keep the old decoder from consuming it until the boundary is known.
+    session->m_VideoDecoder->pauseAuroraVideo(true);
+    session->m_AuroraPreparedVideoFormat = target;
+    return true;
 }
 
 bool Session::releaseAuroraDisplayInput()
@@ -124,7 +150,17 @@ bool Session::releaseAuroraDisplayInput()
     auto* session = get();
     if (!session || session->m_AuroraDisplayThread != SDL_ThreadID()) return false;
     const bool switched = session->m_AuroraDisplayBarrier.sent();
+    if (session->m_AuroraVideoFirstFrame && !switched) return false;
     if (!session->m_AuroraDisplayBarrier.release()) return false;
+    if (session->m_AuroraPreparedVideoFormat && !switched && session->m_VideoDecoder && !session->m_TransportLost) {
+        // The host rejected preparation before reporting a new frame. Rejoin
+        // the previous format on an IDR after dropping packets during the pause.
+        session->m_VideoDecoder->pauseAuroraVideo(false);
+        LiRequestIdrFrame();
+    }
+    session->m_AuroraPreparedVideoFormat.reset();
+    session->m_AuroraVideoFirstFrame.reset();
+    session->m_AuroraVideoDecoderReady = false;
     auroraPointerPaused = false;
     if (switched) session->m_InputHandler->enableAuroraDisplayPointer();
     return true;
@@ -378,7 +414,11 @@ void Session::clSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g
 
 bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
                             SDL_Window* window, int videoFormat, int width, int height,
-                            int frameRate, bool enableVsync, bool enableFramePacing, bool testOnly, IVideoDecoder*& chosenDecoder)
+                            int frameRate, bool enableVsync, bool enableFramePacing, bool testOnly, IVideoDecoder*& chosenDecoder
+#ifdef AURORA_STREAM_RUNTIME
+                            , std::optional<uint32_t> auroraFirstFrame, bool auroraVideoPaused
+#endif
+                            )
 {
     DECODER_PARAMETERS params;
 
@@ -396,23 +436,32 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
     params.enableFramePacing = enableFramePacing;
     params.testOnly = testOnly;
     params.vds = vds;
+#ifdef AURORA_STREAM_RUNTIME
+    params.auroraFirstFrame = auroraFirstFrame;
+    params.auroraVideoPaused = auroraVideoPaused;
+#endif
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "V-sync %s",
                 enableVsync ? "enabled" : "disabled");
 
 #ifdef HAVE_SLVIDEO
-    chosenDecoder = new SLVideoDecoder(testOnly);
-    if (chosenDecoder->initialize(&params)) {
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                    "SLVideo video decoder chosen");
-        return true;
-    }
-    else {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                     "Unable to load SLVideo decoder");
-        delete chosenDecoder;
-        chosenDecoder = nullptr;
+#ifdef AURORA_STREAM_RUNTIME
+    if (!auroraFirstFrame && !auroraVideoPaused)
+#endif
+    {
+        chosenDecoder = new SLVideoDecoder(testOnly);
+        if (chosenDecoder->initialize(&params)) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "SLVideo video decoder chosen");
+            return true;
+        }
+        else {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "Unable to load SLVideo decoder");
+            delete chosenDecoder;
+            chosenDecoder = nullptr;
+        }
     }
 #endif
 
@@ -2299,15 +2348,20 @@ void Session::execInternal()
             if (PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &available, nullptr) && available &&
                 ReadFile(stdinHandle, bytes, qMin(available, DWORD(sizeof(bytes))), &size, nullptr)) {
                 displayControl.feed({bytes, size}, [](Aurora::DisplayControlReader::Command command,
-                                                     uint32_t generation, uint32_t frame) {
+                                                     uint32_t first, uint32_t second, uint32_t third) {
                     switch (command) {
                     case Aurora::DisplayControlReader::Command::Pause:
                         std::puts(pauseAuroraDisplayInput() ? Aurora::StreamSession::DisplayPaused
                                                            : Aurora::StreamSession::DisplayPauseDenied);
                         std::fflush(stdout);
                         break;
-                    case Aurora::DisplayControlReader::Command::Present: queueAuroraDisplayBarrier(generation, frame); break;
+                    case Aurora::DisplayControlReader::Command::Present: queueAuroraDisplayBarrier(first, second); break;
                     case Aurora::DisplayControlReader::Command::Release: releaseAuroraDisplayInput(); break;
+                    case Aurora::DisplayControlReader::Command::PrepareVideoFormat:
+                        std::puts(prepareAuroraVideoFormat(first, second, third) ? Aurora::VideoFormatPrepared
+                                                                              : Aurora::VideoFormatPrepareDenied);
+                        std::fflush(stdout);
+                        break;
                     }
                 });
             }
@@ -2329,6 +2383,7 @@ void Session::execInternal()
 #ifdef AURORA_STREAM_RUNTIME
         uint32_t presentedFrame;
         if (m_AuroraDisplayOffered && !m_TransportLost && m_VideoDecoder &&
+            (!m_AuroraPreparedVideoFormat || m_AuroraVideoDecoderReady) &&
             m_VideoDecoder->lastAuroraPresentedFrame(presentedFrame)) {
             m_AuroraDisplayBarrier.service(presentedFrame, [](uint32_t generation, uint32_t frame) {
                 return LiSendAuroraDisplayBarrier(generation, frame) == 0;
@@ -2336,6 +2391,17 @@ void Session::execInternal()
         }
 #endif
         bool waitForEvent = true;
+#ifdef AURORA_STREAM_RUNTIME
+        if (m_AuroraVideoFirstFrame && !m_AuroraVideoDecoderReady
+#ifdef Q_OS_DARWIN
+            && (!m_WaitingForMacFullscreenDecoder || !auroraSessionToolbarTransitioning(m_Window))
+#endif
+            ) {
+            event = {};
+            event.type = SDL_RENDER_DEVICE_RESET;
+            waitForEvent = false;
+        }
+#endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
         if (m_WaitingForMacFullscreenDecoder && !auroraSessionToolbarTransitioning(m_Window)) {
             // Some AppKit transitions complete without a usable SDL size event.
@@ -2640,6 +2706,7 @@ void Session::execInternal()
 
             // Destroy the old decoder
             delete m_VideoDecoder;
+            m_VideoDecoder = nullptr;
 
             // Insert a barrier to discard any additional window events
             // that could cause the renderer to be and recreated again.
@@ -2662,12 +2729,23 @@ void Session::execInternal()
             SDL_FlushEvent(SDL_RENDER_TARGETS_RESET);
 
             {
+                int width = m_ActiveVideoWidth;
+                int height = m_ActiveVideoHeight;
+                int frameRate = m_ActiveVideoFrameRate;
+#ifdef AURORA_STREAM_RUNTIME
+                if (m_AuroraVideoFirstFrame) {
+                    const auto& target = *m_AuroraPreparedVideoFormat;
+                    width = int(target.width);
+                    height = int(target.height);
+                    frameRate = int(target.fps);
+                }
+#endif
                 // If the stream exceeds the display refresh rate (plus some slack),
                 // forcefully disable V-sync to allow the stream to render faster
                 // than the display.
                 int displayHz = StreamUtils::getDisplayRefreshRate(m_Window);
                 bool enableVsync = m_Preferences->enableVsync;
-                if (displayHz + 5 < m_StreamConfig.fps) {
+                if (displayHz + 5 < frameRate) {
                     SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                                 "Disabling V-sync because refresh rate limit exceeded");
                     enableVsync = false;
@@ -2676,13 +2754,20 @@ void Session::execInternal()
                 // Choose a new decoder (hopefully the same one, but possibly
                 // not if a GPU was removed or something).
                 if (!chooseDecoder(m_Preferences->videoDecoderSelection,
-                                   m_Window, m_ActiveVideoFormat, m_ActiveVideoWidth,
-                                   m_ActiveVideoHeight, m_ActiveVideoFrameRate,
+                                   m_Window, m_ActiveVideoFormat, width, height, frameRate,
                                    enableVsync,
                                    enableVsync && m_Preferences->framePacing,
                                    false,
-                                   s_ActiveSession->m_VideoDecoder)) {
+                                   m_VideoDecoder
+#ifdef AURORA_STREAM_RUNTIME
+                                   , m_AuroraVideoFirstFrame,
+                                   m_AuroraPreparedVideoFormat.has_value() && !m_AuroraVideoFirstFrame
+#endif
+                                   )) {
                     SDL_AtomicUnlock(&m_DecoderLock);
+#ifdef AURORA_STREAM_RUNTIME
+                    if (m_AuroraPreparedVideoFormat) m_UnexpectedTermination = true;
+#endif
                     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                                  "Failed to recreate decoder after reset");
                     emit displayLaunchError(tr("Unable to initialize video decoder. Please check your streaming settings and try again."));
@@ -2696,6 +2781,15 @@ void Session::execInternal()
                     m_InputHandler->setCaptureActive(true);
                     needsPostDecoderCreationCapture = false;
                 }
+#ifdef AURORA_STREAM_RUNTIME
+                if (m_AuroraVideoFirstFrame) {
+                    m_ActiveVideoWidth = width;
+                    m_ActiveVideoHeight = height;
+                    m_ActiveVideoFrameRate = frameRate;
+                    m_InputHandler->setAuroraVideoSize(width, height);
+                    m_AuroraVideoDecoderReady = true;
+                }
+#endif
             }
 
             // Request an IDR frame to complete the reset

@@ -7,6 +7,10 @@
 #include "ffmpeg-renderers/renderer.h"
 #include "ffmpeg-renderers/pacer/pacer.h"
 
+#ifdef AURORA_STREAM_RUNTIME
+#include "streaming/aurora-display-barrier.h"
+#endif
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 }
@@ -28,6 +32,7 @@ public:
 #ifdef AURORA_STREAM_RUNTIME
     bool canConfirmAuroraPresentation() const override;
     bool lastAuroraPresentedFrame(uint32_t& frame) override;
+    void pauseAuroraVideo(bool paused) override;
 #ifdef Q_OS_DARWIN
     bool hasAuroraReadyFrame() const override;
 #endif
@@ -102,6 +107,9 @@ private:
     bool m_TestOnly;
     SDL_Thread* m_DecoderThread;
     SDL_atomic_t m_DecoderThreadShouldQuit;
+#ifdef AURORA_STREAM_RUNTIME
+    Aurora::VideoFormatInput m_AuroraVideoInput;
+#endif
 
     // Data buffers in the queued DU are not valid
     QQueue<DECODE_UNIT> m_FrameInfoQueue;

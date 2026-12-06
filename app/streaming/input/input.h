@@ -100,6 +100,7 @@ public:
 #ifdef AURORA_STREAM_RUNTIME
     void resetAuroraDisplayPointer();
     void enableAuroraDisplayPointer();
+    void setAuroraVideoSize(int width, int height);
 #endif
 
     int getAttachedGamepadMask();

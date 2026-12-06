@@ -52,7 +52,9 @@ int main()
 
     DisplayBarrier newWorker;
     PresentedFrame replacementRenderer;
-    require(newWorker.pause() && newWorker.queue(1, 0));
+    require(!newWorker.canPrepareVideoFormat());
+    require(newWorker.pause() && newWorker.canPrepareVideoFormat());
+    require(newWorker.queue(1, 0) && !newWorker.canPrepareVideoFormat());
     require(!replacementRenderer.latest(frame));
     replacementRenderer.record(0);
     require(replacementRenderer.latest(frame) && frame == 0);
@@ -74,12 +76,44 @@ int main()
     dxgi.clear();
     require(!dxgi.find(2, frame));
 
+    for (uint32_t fps : {30u, 60u, 120u, 144u})
+        require(VideoFormat{2560, 1440, fps}.valid());
+    require(!VideoFormat{0, 1440, 60}.valid());
+    require(!VideoFormat{1920, 1081, 60}.valid());
+    require(!VideoFormat{7682, 4320, 120}.valid());
+    require(!VideoFormat{1920, 1080, 90}.valid());
+    require(serialAtOrAfter(0, 0));
+    require(!serialAtOrAfter(0xffffffffu, 0));
+    require(serialAtOrAfter(0, 0xffffffffu));
+
+    using Decision = VideoFormatInput::Decision;
+    VideoFormatInput previousVideo;
+    previousVideo.initialize({}, 1920, 1080, false);
+    require(previousVideo.receive(1, true) == Decision::Accept);
+    previousVideo.pause(true);
+    require(previousVideo.receive(2, true) == Decision::Drop);
+    require(previousVideo.decoded(1920, 1080, true) == Decision::Drop);
+    previousVideo.pause(false);
+    require(previousVideo.receive(3, false) == Decision::RequestIdr);
+    require(previousVideo.receive(4, true) == Decision::Accept);
+    require(previousVideo.decoded(1920, 1080, true) == Decision::Accept);
+
+    VideoFormatInput newVideo;
+    newVideo.initialize(0, 2560, 1440, false);
+    require(newVideo.receive(0xffffffffu, true) == Decision::Drop);
+    require(newVideo.receive(1, false) == Decision::RequestIdr);
+    require(newVideo.receive(2, true) == Decision::Accept);
+    require(newVideo.receive(1, true) == Decision::Drop);
+    require(newVideo.decoded(1920, 1080, true) == Decision::RequestIdr);
+    require(newVideo.decoded(2560, 1440, false) == Decision::RequestIdr);
+    require(newVideo.decoded(2560, 1440, true) == Decision::Accept);
+
     DisplayControlReader reader;
     using Command = DisplayControlReader::Command;
-    std::vector<std::tuple<Command, uint32_t, uint32_t>> commands;
+    std::vector<std::tuple<Command, uint32_t, uint32_t, uint32_t>> commands;
     auto feed = [&](std::string_view bytes) {
-        reader.feed(bytes, [&](Command command, uint32_t generation, uint32_t firstFrame) {
-            commands.emplace_back(command, generation, firstFrame);
+        reader.feed(bytes, [&](Command command, uint32_t first, uint32_t second, uint32_t third) {
+            commands.emplace_back(command, first, second, third);
         });
     };
     const std::string pause = StreamSession::DisplayPause;
@@ -94,8 +128,20 @@ int main()
     feed(std::string(200, 'x') + pause);
     feed(StreamSession::DisplayRelease);
     require(commands.size() == 3);
-    require(commands[0] == std::make_tuple(Command::Pause, 0u, 0u));
-    require(commands[1] == std::make_tuple(Command::Present, 0xffffffffu, 0u));
-    require(commands[2] == std::make_tuple(Command::Release, 0u, 0u));
-    std::puts("PASS display barrier lifecycle, presentation IDs, uint32 wrap, and private pipe framing");
+    require(commands[0] == std::make_tuple(Command::Pause, 0u, 0u, 0u));
+    require(commands[1] == std::make_tuple(Command::Present, 0xffffffffu, 0u, 0u));
+    require(commands[2] == std::make_tuple(Command::Release, 0u, 0u, 0u));
+
+    commands.clear();
+    const std::string prepare = VideoFormatPrepare;
+    feed(prepare + "2560,");
+    require(commands.empty());
+    feed("1440,144\n" + present + "3,0\n");
+    feed(prepare + "1920,1080,60,4\n" + prepare + "4294967296,1080,60\n");
+    require(commands.size() == 4);
+    require(commands[0] == std::make_tuple(Command::PrepareVideoFormat, 2560u, 1440u, 144u));
+    require(commands[1] == std::make_tuple(Command::Present, 3u, 0u, 0u));
+    require(commands[2] == std::make_tuple(Command::PrepareVideoFormat, 0u, 0u, 0u));
+    require(commands[3] == commands[2]);
+    std::puts("PASS display barrier, format preparation, presentation IDs, and private pipe framing");
 }

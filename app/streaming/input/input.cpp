@@ -462,6 +462,12 @@ void SdlInputHandler::setCaptureActive(bool active)
 }
 
 #ifdef AURORA_STREAM_RUNTIME
+void SdlInputHandler::setAuroraVideoSize(int width, int height)
+{
+    m_StreamWidth = width;
+    m_StreamHeight = height;
+}
+
 void SdlInputHandler::enableAuroraDisplayPointer()
 {
     const bool captured = isCaptureActive();

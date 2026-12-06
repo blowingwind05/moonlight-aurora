@@ -426,6 +426,11 @@ bool FFmpegVideoDecoder::completeInitialization(const AVCodec* decoder, enum AVP
         return false;
     }
 
+#ifdef AURORA_STREAM_RUNTIME
+    if (!testFrame && (params->auroraFirstFrame || params->auroraVideoPaused) &&
+        !canConfirmAuroraPresentation()) return false;
+#endif
+
     m_RequiredPixelFormat = requiredFormat;
     m_StreamFps = params->frameRate;
     m_VideoFormat = params->videoFormat;
@@ -606,6 +611,9 @@ bool FFmpegVideoDecoder::completeInitialization(const AVCodec* decoder, enum AVP
         // Tell overlay manager to use this frontend renderer
         Session::get()->getOverlayManager().setOverlayRenderer(m_FrontendRenderer);
 
+#ifdef AURORA_STREAM_RUNTIME
+        m_AuroraVideoInput.initialize(params->auroraFirstFrame, params->width, params->height, params->auroraVideoPaused);
+#endif
         // Only create the decoder thread when instantiating the decoder for real. It will use APIs from
         // moonlight-common-c that can only be legally called with an established connection.
         m_DecoderThread = SDL_CreateThread(FFmpegVideoDecoder::decoderThreadProcThunk, "FFDecoder", (void*)this);
@@ -1532,6 +1540,15 @@ void FFmpegVideoDecoder::decoderThreadProc()
 
                     m_ActiveWndVideoStats.decodedFrames++;
 
+#ifdef AURORA_STREAM_RUNTIME
+                    const auto decision = m_AuroraVideoInput.decoded(frame->width, frame->height,
+                        !(frame->flags & AV_FRAME_FLAG_CORRUPT) && !frame->decode_error_flags);
+                    if (decision != Aurora::VideoFormatInput::Decision::Accept) {
+                        av_frame_free(&frame);
+                        if (decision == Aurora::VideoFormatInput::Decision::RequestIdr) LiRequestIdrFrame();
+                        continue;
+                    }
+#endif
                     // Queue the frame for rendering (or render now if pacer is disabled)
                     m_Pacer->submitFrame(frame);
                 }
@@ -1594,6 +1611,13 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
 
     SDL_assert(!m_TestOnly);
 
+#ifdef AURORA_STREAM_RUNTIME
+    switch (m_AuroraVideoInput.receive(static_cast<uint32_t>(du->frameNumber), du->frameType == FRAME_TYPE_IDR)) {
+    case Aurora::VideoFormatInput::Decision::Drop: return DR_OK;
+    case Aurora::VideoFormatInput::Decision::RequestIdr: return DR_NEED_IDR;
+    case Aurora::VideoFormatInput::Decision::Accept: break;
+    }
+#endif
     // If this is the first frame, reject anything that's not an IDR frame
     if (m_FramesIn == 0 && du->frameType != FRAME_TYPE_IDR) {
         return DR_NEED_IDR;
@@ -1766,6 +1790,11 @@ bool FFmpegVideoDecoder::canConfirmAuroraPresentation() const
 bool FFmpegVideoDecoder::lastAuroraPresentedFrame(uint32_t& frame)
 {
     return canConfirmAuroraPresentation() && m_FrontendRenderer->lastAuroraPresentedFrame(frame);
+}
+
+void FFmpegVideoDecoder::pauseAuroraVideo(bool paused)
+{
+    m_AuroraVideoInput.pause(paused);
 }
 #ifdef Q_OS_DARWIN
 bool FFmpegVideoDecoder::hasAuroraReadyFrame() const

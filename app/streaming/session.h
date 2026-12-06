@@ -63,8 +63,9 @@ public:
 
 #ifdef AURORA_STREAM_RUNTIME
     bool transportLost() const { return m_TransportLost.load(); }
-    // These three actions are scoped to the active SDL worker and its thread.
+    // These actions are scoped to the active SDL worker and its thread.
     static bool pauseAuroraDisplayInput();
+    static bool prepareAuroraVideoFormat(uint32_t width, uint32_t height, uint32_t fps);
     static bool queueAuroraDisplayBarrier(uint32_t generation, uint32_t firstFrame);
     static bool releaseAuroraDisplayInput();
     static bool auroraDisplayInputPaused();
@@ -133,8 +134,11 @@ private:
     bool chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
                        SDL_Window* window, int videoFormat, int width, int height,
                        int frameRate, bool enableVsync, bool enableFramePacing,
-                       bool testOnly,
-                       IVideoDecoder*& chosenDecoder);
+                       bool testOnly, IVideoDecoder*& chosenDecoder
+#ifdef AURORA_STREAM_RUNTIME
+                       , std::optional<uint32_t> auroraFirstFrame = {}, bool auroraVideoPaused = false
+#endif
+                       );
 
     static
     void clStageStarting(int stage);
@@ -219,6 +223,9 @@ private:
     bool m_AuroraDisplayOffered = false;
     SDL_threadID m_AuroraDisplayThread = 0;
     Aurora::DisplayBarrier m_AuroraDisplayBarrier;
+    std::optional<Aurora::VideoFormat> m_AuroraPreparedVideoFormat;
+    std::optional<uint32_t> m_AuroraVideoFirstFrame;
+    bool m_AuroraVideoDecoderReady = false;
 #ifdef Q_OS_DARWIN
     bool m_RouteSwitched = false;
 #endif

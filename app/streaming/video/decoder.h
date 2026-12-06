@@ -4,6 +4,10 @@
 #include <SDL.h>
 #include "settings/streamingpreferences.h"
 
+#ifdef AURORA_STREAM_RUNTIME
+#include <optional>
+#endif
+
 #define SDL_CODE_FRAME_READY 0
 
 #define MAX_SLICES 4
@@ -46,6 +50,10 @@ typedef struct _DECODER_PARAMETERS {
     bool enableVsync;
     bool enableFramePacing;
     bool testOnly;
+#ifdef AURORA_STREAM_RUNTIME
+    std::optional<uint32_t> auroraFirstFrame;
+    bool auroraVideoPaused = false;
+#endif
 } DECODER_PARAMETERS, *PDECODER_PARAMETERS;
 
 #define WINDOW_STATE_CHANGE_SIZE 0x01
@@ -80,6 +88,7 @@ public:
 #ifdef AURORA_STREAM_RUNTIME
     virtual bool canConfirmAuroraPresentation() const { return false; }
     virtual bool lastAuroraPresentedFrame(uint32_t&) { return false; }
+    virtual void pauseAuroraVideo(bool) {}
 #ifdef Q_OS_DARWIN
     virtual bool hasAuroraReadyFrame() const { return false; }
 #endif
