@@ -37,9 +37,9 @@ struct VideoFormat {
     }
 };
 
-inline constexpr char VideoFormatPrepare[] = "aurora-video-format-prepare,";
-inline constexpr char VideoFormatPrepared[] = "aurora-video-format-prepared";
-inline constexpr char VideoFormatPrepareDenied[] = "aurora-video-format-prepare-denied";
+using StreamSession::VideoFormatPrepare;
+using StreamSession::VideoFormatPrepared;
+using StreamSession::VideoFormatPrepareDenied;
 
 class VideoFormatInput {
 public:

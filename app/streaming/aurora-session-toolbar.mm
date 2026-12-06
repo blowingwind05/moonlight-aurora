@@ -2787,7 +2787,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (BOOL)tryVideoFormat:(NSString*)value forKey:(NSString*)key
 {
     const bool size = [key isEqualToString:@"resolution"];
-    if ((!size && ![key isEqualToString:@"fps"]) || (size && [value isEqualToString:@"host"]) ||
+    if ((!size && ![key isEqualToString:@"fps"]) ||
         !_displayState.value(QStringLiteral("canConfigure")).toBool() || !privacy || !privacy->prepareVideoFormat ||
         !privacy->pauseDisplayInput || !privacy->presentDisplayAfter || !privacy->releaseDisplayInput)
         return NO;
@@ -2799,12 +2799,19 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
     NSString* resolution = size ? value : _preferences[@"resolution"];
     const int fps = size ? (active.fps ? active.fps : [_preferences[@"fps"] intValue]) : value.intValue;
-    const auto format = AuroraDisplayControls::requestedVideoFormat(resolution ? QString::fromNSString(resolution) : QString(),
-        fps, active);
+    const auto format = size && [value isEqualToString:@"host"]
+        ? AuroraDisplayControls::activeDisplayVideoFormat(_displayState, fps)
+        : AuroraDisplayControls::requestedVideoFormat(resolution ? QString::fromNSString(resolution) : QString(),
+            fps, active);
     if (id.isEmpty() || !format.valid() || _sessionSafetyEnding)
         return NO;
     if (_displayProbePending || _displaySwitch.active() || [self captureGainPending] || !privacy->canKeepApplication()) {
         [self setControlReconfigurationMessage:@"请等待当前会话操作完成并确认隐私保护已关闭。"];
+        return YES;
+    }
+    if (active.valid() && format == active) {
+        [self saveControlValue:value forKey:key];
+        [self setControlReconfigurationMessage:@"当前画面已使用所选设置。"];
         return YES;
     }
     if (!privacy->pauseDisplayInput())
