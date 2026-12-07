@@ -6,6 +6,7 @@
 #include "../qt-session/AuroraPrivacyArtwork.h"
 
 #include <QAbstractEventDispatcher>
+#include <QEventLoop>
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QDeadlineTimer>
@@ -99,6 +100,8 @@ static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, con
     const QDeadlineTimer deadline(timeoutMs, Qt::PreciseTimer);
     if (outcome) outcome->started = true;
     const auto arguments = QStringList{command, target.endpoint, target.uuid} + options;
+    // QThreadPool worker threads initialize their Qt event dispatcher lazily when QEventLoop is constructed.
+    QEventLoop ensureEventDispatcher;
     // Choose the legacy entry before dispatch so a lost response cannot replay a write.
     auto result = QAbstractEventDispatcher::instance()
         ? runAuroraPairedControl(arguments, binaryImage, deadline, cancelled)

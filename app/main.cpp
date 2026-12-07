@@ -66,6 +66,7 @@
 #include "backend/computermanager.h"
 #ifdef AURORA_STREAM_RUNTIME
 #include <QAbstractEventDispatcher>
+#include <QEventLoop>
 #if defined(Q_OS_WIN32)
 #include <fcntl.h>
 #include <io.h>
@@ -476,7 +477,11 @@ AuroraPairedControlResult runAuroraPairedControl(const QStringList& args, bool b
             (relay.isNull() && !relayUuid.isEmpty())) {
         return {2, "Aurora " + command.toUtf8() + " target does not match its GameStream relay."};
     }
-    if (!QCoreApplication::instance() || QCoreApplication::closingDown() || !QAbstractEventDispatcher::instance())
+    if (!QCoreApplication::instance() || QCoreApplication::closingDown())
+        return {4, "Aurora paired controls require a running Qt event dispatcher."};
+    // QThreadPool worker threads create their Qt event dispatcher lazily on first QEventLoop construction.
+    QEventLoop ensureEventDispatcher;
+    if (!QAbstractEventDispatcher::instance())
         return {4, "Aurora paired controls require a running Qt event dispatcher."};
     const auto stopped = [&] { return deadline.hasExpired() || (cancelled && cancelled()); };
     if (stopped())
