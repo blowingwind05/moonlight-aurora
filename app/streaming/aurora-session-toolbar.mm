@@ -778,7 +778,10 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     std::bitset<256> _appearanceMouseButtons;
     int _appearanceSaveRequest;
     std::unique_ptr<Aurora::MacSessionControlTransport> _transport;
-    std::optional<bool> _lastImmersiveForPreference;
+    std::optional<bool> _lastFullscreenForPreference;
+    NSButton* _fullscreenButton;
+    NSHashTable* _originalFullscreenTarget;
+    SEL _originalFullscreenAction;
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
@@ -798,10 +801,6 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     NSInteger _controlPage;
     BOOL _showFloatingControls;
     BOOL _nativeFullscreen;
-    BOOL _immersiveFullscreen;
-    BOOL _requestedImmersiveFullscreen;
-    BOOL _returnToSystemFullscreen;
-    NSView* _systemFullscreenBar;
     BOOL _nativeFullscreenTransition;
     BOOL _sdlFullscreenRequest;
     NSSize _videoAspect;
@@ -826,8 +825,6 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)beginFullscreenRequest;
 - (void)finishFullscreenRequest:(BOOL)accepted;
 - (void)syncFullscreenChrome;
-- (void)showSystemFullscreenTitleBar;
-- (void)positionSystemFullscreenTitleBar;
 - (void)updateConnectionQuality:(BOOL)poor;
 - (void)configureSessionControls;
 - (void)syncControlState;
@@ -1235,10 +1232,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)positionDisplayTab:(NSNotification*)notification
 {
-    if (_nativeFullscreen && !_immersiveFullscreen) {
-        [self positionSystemFullscreenTitleBar];
-        return;
-    }
     if (_qtTitle) {
         _display.hidden = YES;
         [self positionQtTitleBar];
@@ -1299,10 +1292,45 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self resizeItems];
 }
 
+- (void)restoreFullscreenButton
+{
+    if (_fullscreenButton.target == self && _fullscreenButton.action == @selector(toggleStreamFullscreen:)) {
+        _fullscreenButton.target = _originalFullscreenTarget.anyObject;
+        _fullscreenButton.action = _originalFullscreenAction;
+    }
+    [_fullscreenButton release];
+    _fullscreenButton = nil;
+    [_originalFullscreenTarget release];
+    _originalFullscreenTarget = nil;
+}
+
+- (void)bindFullscreenButton
+{
+    if (_connectionWindow) return;
+    auto* button = [_window standardWindowButton:NSWindowZoomButton];
+    if (button == _fullscreenButton && button.target == self && button.action == @selector(toggleStreamFullscreen:))
+        return;
+    [self restoreFullscreenButton];
+    if (!button) return;
+    _fullscreenButton = [button retain];
+    _originalFullscreenTarget = [[NSHashTable weakObjectsHashTable] retain];
+    if (button.target) [_originalFullscreenTarget addObject:button.target];
+    _originalFullscreenAction = button.action;
+    button.target = self;
+    button.action = @selector(toggleStreamFullscreen:);
+}
+
+- (void)toggleStreamFullscreen:(id)sender
+{
+    // Route the green button through SDL so playback prepares for the transition.
+    [self dispatchControlAction:AuroraToolbarAction::ToggleFullscreen];
+}
+
 - (void)showIfWindowed
 {
     if (![self fullscreenTransitioning] && !_nativeFullscreen && !(_window.styleMask & NSWindowStyleMaskFullScreen)) {
         if (!_window.toolbar.visible) _window.toolbar.visible = YES;
+        [self bindFullscreenButton];
         [self resizeItems];
         _qtTitleHost.hidden = NO;
         if (_qtTitle && !_qtTitle->isVisible()) {
@@ -1310,58 +1338,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             _qtTitle->show();
             qtTitleVisible = true;
         }
-    }
-}
-
-- (void)showSystemFullscreenTitleBar
-{
-    [self prepareQtTitleBar];
-    if (_qtTitle) {
-        _qtTitleHost.hidden = NO;
-        _qtTitle->rootObject()->setProperty("leadingWindowInset", 0);
-    } else if (!_systemFullscreenBar) {
-        _systemFullscreenBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, NSWidth(_window.frame), GroupHeight)];
-        _systemFullscreenBar.wantsLayer = YES;
-        _systemFullscreenBar.layer.backgroundColor = rgb(0xedf1f8).CGColor;
-        auto* name = [NSTextField labelWithString:_device.stringValue];
-        name.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
-        name.textColor = rgb(0x19283f);
-        name.frame = NSMakeRect(12, (GroupHeight - 17) / 2, 190, 17);
-        [_systemFullscreenBar addSubview:name];
-        auto* controls = [[[AuroraToolbarButton alloc] initWithLabel:@"控制中心" symbol:ControlCenterSymbol
-            target:self action:@selector(showControls:) warning:NO] autorelease];
-        controls.frame = NSMakeRect(NSWidth(_systemFullscreenBar.bounds) - 106,
-            (GroupHeight - ButtonHeight) / 2, 98, ButtonHeight);
-        controls.autoresizingMask = NSViewMinXMargin;
-        [_systemFullscreenBar addSubview:controls];
-    }
-    [self positionSystemFullscreenTitleBar];
-    if (_qtTitle && !_qtTitle->isVisible()) {
-        _qtTitle->show();
-        qtTitleVisible = true;
-    }
-}
-
-- (void)positionSystemFullscreenTitleBar
-{
-    if ([self fullscreenTransitioning]) return;
-    auto* bar = _qtTitle ? static_cast<NSView*>(_qtTitleHost) : _systemFullscreenBar;
-    auto* video = _window.contentView;
-    auto* parent = video.superview;
-    if (!bar || !parent) return;
-
-    const NSRect bounds = video.bounds;
-    const CGFloat top = video.isFlipped ? NSMinY(bounds) : NSMaxY(bounds) - GroupHeight;
-    const auto band = [video convertRect:NSMakeRect(NSMinX(bounds), top, NSWidth(bounds), GroupHeight) toView:parent];
-    if (bar.superview != parent) {
-        [bar removeFromSuperviewWithoutNeedingDisplay];
-        [parent addSubview:bar positioned:NSWindowAbove relativeTo:video];
-    }
-    if (!NSEqualRects(bar.frame, band)) bar.frame = band;
-    if (_qtTitle) {
-        const QSize size(qRound(NSWidth(band)), GroupHeight);
-        _qtTitle->rootObject()->setProperty("layoutWidth", size.width());
-        if (_qtTitle->size() != size) _qtTitle->resize(size);
     }
 }
 
@@ -1409,9 +1385,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_floatingPanel.parentWindow == _window) [self positionFullscreenControls];
     if (_appearanceEditor) [self positionControlCenter];
     else if (_controlCenter.visible) [self closeControlCenter];
-    if (_nativeFullscreen && !_immersiveFullscreen)
-        [self positionSystemFullscreenTitleBar];
-    else if (!_nativeFullscreen && !(_window.styleMask & NSWindowStyleMaskFullScreen))
+    if (!_nativeFullscreen && !(_window.styleMask & NSWindowStyleMaskFullScreen))
         [self resizeItems];
 }
 
@@ -1429,7 +1403,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)setVideoWidth:(int)width height:(int)height fullscreen:(BOOL)fullscreen
 {
-    if (!_lastImmersiveForPreference) _lastImmersiveForPreference = bool(_immersiveFullscreen);
+    if (!_lastFullscreenForPreference) _lastFullscreenForPreference = bool(_nativeFullscreen);
     _encodedWidth = width;
     _encodedHeight = height;
     _videoAspect = width > 0 && height > 0 ? NSMakeSize(static_cast<CGFloat>(width) / height, 1) : NSZeroSize;
@@ -1449,14 +1423,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self showFullscreenControls:NO];
     [self hideQtTitleBar];
     [_qtTitleHost removeFromSuperviewWithoutNeedingDisplay];
-    [_systemFullscreenBar removeFromSuperviewWithoutNeedingDisplay];
     _display.hidden = YES;
 }
 
 - (void)beginFullscreenRequest
 {
     _sdlFullscreenRequest = YES;
-    _requestedImmersiveFullscreen = !_nativeFullscreen && !(_window.styleMask & NSWindowStyleMaskFullScreen);
     [self detachFullscreenChrome];
     [self updateVideoAspectConstraint:NO];
 }
@@ -1464,9 +1436,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)finishFullscreenRequest:(BOOL)accepted
 {
     _sdlFullscreenRequest = NO;
-    if (accepted)
-        _immersiveFullscreen = _requestedImmersiveFullscreen;
-    else
+    if (!accepted)
         _nativeFullscreenTransition = NO;
     sendAction(streamWindowId, AuroraToolbarAction::SyncFullscreenChrome);
 }
@@ -1505,27 +1475,16 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!sdl) return;
     _nativeFullscreen = (_window.styleMask & NSWindowStyleMaskFullScreen) ||
                         (SDL_GetWindowFlags(sdl) & SDL_WINDOW_FULLSCREEN);
-    if (!_nativeFullscreen) {
-        _immersiveFullscreen = NO;
-        _returnToSystemFullscreen = NO;
-    }
-    if (_lastImmersiveForPreference && *_lastImmersiveForPreference != bool(_immersiveFullscreen))
-        [self saveControlValue:_immersiveFullscreen ? @"fullscreen" : @"windowed" forKey:@"display-mode"];
-    _lastImmersiveForPreference = bool(_immersiveFullscreen);
+    if (_lastFullscreenForPreference && *_lastFullscreenForPreference != bool(_nativeFullscreen))
+        [self saveControlValue:_nativeFullscreen ? @"fullscreen" : @"windowed" forKey:@"display-mode"];
+    _lastFullscreenForPreference = bool(_nativeFullscreen);
     [self updateVideoAspectConstraint:!_nativeFullscreen];
     if (_nativeFullscreen) {
         _qtTitleSpacer.hidden = YES;
         if (_window.toolbar.visible) _window.toolbar.visible = NO;
-        if (_immersiveFullscreen) {
-            [self hideQtTitleBar];
-            [_systemFullscreenBar removeFromSuperviewWithoutNeedingDisplay];
-            [self showFullscreenControls:YES];
-        } else {
-            [self showFullscreenControls:NO];
-            [self showSystemFullscreenTitleBar];
-        }
+        [self hideQtTitleBar];
+        [self showFullscreenControls:YES];
     } else {
-        [_systemFullscreenBar removeFromSuperviewWithoutNeedingDisplay];
         _qtTitleSpacer.hidden = NO;
         [self showFullscreenControls:NO];
         [self showIfWindowed];
@@ -1714,13 +1673,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)dispatchControlAction:(AuroraToolbarAction)action
 {
     [self closeControlCenter];
-    if (action == AuroraToolbarAction::ToggleFullscreen && ![self fullscreenTransitioning] &&
-        _nativeFullscreen && (!_immersiveFullscreen || _returnToSystemFullscreen)) {
-        _immersiveFullscreen = !_immersiveFullscreen;
-        _returnToSystemFullscreen = _immersiveFullscreen;
-        [self syncFullscreenChrome];
-        return;
-    }
     if (action == AuroraToolbarAction::Disconnect && _transport)
         _transport->finishSession();
     else
@@ -2539,11 +2491,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)dealloc
 {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self restoreFullscreenButton];
     [self closeControlCenter];
     _transport.reset();
     [self destroyQtTitleBarRemovingSpacer:NO];
-    [_systemFullscreenBar removeFromSuperviewWithoutNeedingDisplay];
-    [_systemFullscreenBar release];
     if (_qtControls) {
         auto* view = reinterpret_cast<NSView*>(_qtControls->winId());
         [view removeFromSuperview];
