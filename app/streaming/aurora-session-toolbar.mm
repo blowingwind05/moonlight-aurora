@@ -792,6 +792,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     std::bitset<SDL_NUM_SCANCODES> _localKeys;
     id _controlMonitor;
     bool _hasPreferences;
+    QVariantMap _companionState;
     QString _reconfigurationMessage;
     bool _formatRecoveryRequested;
     NSInteger _controlPage;
@@ -868,6 +869,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (BOOL)routeLocalKey:(const SDL_KeyboardEvent&)key captureActive:(BOOL)captureActive;
 - (void)restoreVideoFocus;
 - (void)activateControlPage:(NSInteger)page;
+- (void)setCompanionState:(const QVariantMap&)state;
 - (void)publishControlCenterState;
 - (void)resizeQtControlCenter;
 - (void)closeControlsAndRestoreFocus;
@@ -1572,6 +1574,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     else [self dispatchControlAction:action];
 }
 
+- (void)setCompanionState:(const QVariantMap&)state
+{
+    _companionState = state;
+    [self publishControlCenterState];
+}
+
 - (void)publishControlCenterState
 {
     if (!_transport || !_qtControls || !_qtControls->rootObject()) return;
@@ -1590,6 +1598,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             feedback = QStringLiteral("实时编码器 %1 kbps").arg(bitrate.liveBitrate()->encoderKbps);
     }
     const QVariantMap state{
+        {QStringLiteral("companion"), _companionState},
         {QStringLiteral("preferences"), settings},
         {QStringLiteral("settingsWritable"), _hasPreferences && !settingsPending},
         {QStringLiteral("inputWritable"), _hasPreferences && !(privacy && privacy->safetyEnding)},
@@ -1646,6 +1655,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _qtControls->onAudioGain = [self](int value) { _transport->core.safety().requestAudioGain(value); };
         _qtControls->onSafety = [self](const QString& key, bool enabled) { [self requestSessionSafety:key enabled:enabled]; };
         _qtControls->onPrivacy = [self](const QString& mode) { _transport->core.privacy().setMode(mode); };
+        _qtControls->onManageUnlockPassword = [self] {
+            [self closeControlsAndRestoreFocus];
+            std::puts(Aurora::StreamSession::ManageUnlockPassword);
+            std::fflush(stdout);
+        };
         _qtControls->onPrivacyAppearance = [self] { [self openPrivacyAppearance:nil]; };
         _qtControls->onReleaseMouse = [self] { [self dispatchControlAction:AuroraToolbarAction::ReleaseMouse]; };
     }
@@ -2092,7 +2106,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)requestControlSetting:(const QString&)key value:(const QString&)value
 {
     if (!_hasPreferences || !_transport || !privacy || !privacy->live || privacy->safetyEnding) return;
-    if (key == QLatin1String("mouse-buttons-swap") || key == QLatin1String("reverse-scroll-direction")) {
+    if (key == QLatin1String("auto-unlock") || key == QLatin1String("clipboard-sync")) {
+        if (value == QLatin1String("on") || value == QLatin1String("off")) {
+            std::fprintf(stdout, "aurora-stream-setting/1\\t%s\\t%s\\n", qPrintable(key), qPrintable(value));
+            std::fflush(stdout);
+        }
+    } else if (key == QLatin1String("mouse-buttons-swap") || key == QLatin1String("reverse-scroll-direction")) {
         if (value == QLatin1String("on") || value == QLatin1String("off")) {
             sendAction(streamWindowId, key == QLatin1String("mouse-buttons-swap") ? AuroraToolbarAction::SwapMouseButtons :
                        AuroraToolbarAction::ReverseScrollDirection, value == QLatin1String("on"));
@@ -2635,6 +2654,10 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
         [controller configureSessionControls];
     }
 
+    if (qEnvironmentVariableIntValue(Aurora::StreamSession::SwitchChannel) == 1) {
+        std::puts(Aurora::StreamSession::CompanionUiReady);
+        std::fflush(stdout);
+    }
     [controller setVideoWidth:videoWidth height:videoHeight fullscreen:fullscreen];
     if ([controller fullscreenTransitioning]) return false;
     if (fullscreen) {
@@ -2738,4 +2761,10 @@ bool auroraSessionCaptureGainPending(SDL_Window* window)
 void notifyAuroraPlaybackReconfigurationDenied(SDL_Window* window)
 {
     [auroraToolbar(nativeWindow(window)) playbackReconfigurationDenied];
+}
+
+void updateAuroraCompanionState(SDL_Window* window, const QByteArray& json)
+{
+    const auto state = QJsonDocument::fromJson(json);
+    if (state.isObject()) [auroraToolbar(nativeWindow(window)) setCompanionState:state.object().toVariantMap()];
 }

@@ -38,6 +38,7 @@ void clearAuroraSessionToolbar(SDL_Window* window);
 void setAuroraSessionToolbarConnectionQuality(SDL_Window* window, bool poor);
 void confirmAuroraSessionInputSetting(SDL_Window* window, AuroraToolbarAction action, bool enabled);
 bool auroraSessionCaptureGainPending(SDL_Window* window);
+void updateAuroraCompanionState(SDL_Window* window, const QByteArray& json);
 void notifyAuroraPlaybackReconfigurationDenied(SDL_Window* window);
 
 #ifdef __OBJC__

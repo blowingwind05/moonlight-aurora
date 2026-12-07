@@ -1,4 +1,7 @@
 #include "session.h"
+#if defined(AURORA_STREAM_RUNTIME) && (defined(Q_OS_WIN32) || defined(Q_OS_DARWIN))
+#include "aurora-unlock-input.h"
+#endif
 #ifdef AURORA_STREAM_RUNTIME
 #include "aurora-connection-details.h"
 #include "aurora-capture-size.h"
@@ -2272,9 +2275,6 @@ void Session::execInternal()
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
     using namespace Aurora::StreamSession;
     pollfd routeSwitchInput{qEnvironmentVariableIntValue(SwitchChannel) == 1 ? STDIN_FILENO : -1, POLLIN, 0};
-    static_assert(sizeof(ReconfigureDenied) == sizeof(SwitchRequest));
-    char routeSwitchFrame[sizeof(SwitchRequest) - 1];
-    size_t routeSwitchBytes = 0;
     const auto denyRouteSwitch = [this] {
         notifyAuroraPlaybackReconfigurationDenied(m_Window);
         std::puts(SwitchDenied);
@@ -2282,6 +2282,10 @@ void Session::execInternal()
     };
 #endif
 #ifdef AURORA_STREAM_RUNTIME
+#if defined(Q_OS_DARWIN) || defined(Q_OS_WIN32)
+    AuroraUnlockInput unlockInput;
+    const auto inputActive = [this] { return m_StreamConfig.requireEncryption && !m_TransportLost.load(); };
+#endif
     m_AuroraDisplayThread = SDL_ThreadID();
 #if defined(Q_OS_DARWIN)
     updateAuroraDisplayCallbacks();
@@ -2290,8 +2294,6 @@ void Session::execInternal()
     const bool readDisplayControl = isEmbedded && qEnvironmentVariableIntValue(Aurora::StreamSession::DisplayChannel) == 1 &&
         stdinHandle && stdinHandle != INVALID_HANDLE_VALUE && GetFileType(stdinHandle) == FILE_TYPE_PIPE;
     Aurora::DisplayControlReader displayControl;
-    QByteArray controlLine;
-    bool discardControlLine = false;
     // The encrypted launch requires an exact, pinned HTTPS endpoint. This
     // loop begins after that launch and the media connection have succeeded.
     NvAddress controlAddress;
@@ -2417,31 +2419,34 @@ void Session::execInternal()
         if (routeSwitchInput.fd >= 0 && poll(&routeSwitchInput, 1, 0) > 0) {
             if (routeSwitchInput.revents & (POLLERR | POLLNVAL)) {
                 routeSwitchInput.fd = -1;
+                unlockInput.cancel();
                 continue;
             }
-            const ssize_t count = read(routeSwitchInput.fd, routeSwitchFrame + routeSwitchBytes,
-                                       sizeof(routeSwitchFrame) - routeSwitchBytes);
+            char bytes[128];
+            const ssize_t count = read(routeSwitchInput.fd, bytes, sizeof(bytes));
             if (count == 0) {
                 routeSwitchInput.fd = -1;
-            } else if (count > 0) {
-                routeSwitchBytes += static_cast<size_t>(count);
-                if (routeSwitchBytes == sizeof(routeSwitchFrame)) {
-                    routeSwitchBytes = 0;
-                    if (std::memcmp(routeSwitchFrame, SwitchRequest, sizeof(routeSwitchFrame)) == 0) {
+                unlockInput.cancel();
+            }
+            for (ssize_t i = 0; i < count && routeSwitchInput.fd >= 0; ++i) {
+                unlockInput.feed(bytes[i], inputActive() && !waitingForAuroraVideo, [&](const QByteArray &frame) {
+                    const auto line = frame + '\n';
+                    if (line == SwitchRequest) {
                         SDL_Event request{};
                         request.type = SDL_USEREVENT;
                         request.user.code = static_cast<Sint32>(AuroraToolbarAction::RouteSwitch);
-                        if (SDL_PushEvent(&request) != 1)
-                            denyRouteSwitch();
-                    } else if (std::memcmp(routeSwitchFrame, ReconfigureDenied, sizeof(routeSwitchFrame)) == 0) {
-                        // A parent-side rejection leaves the existing playback and pipe running.
+                        if (SDL_PushEvent(&request) != 1) denyRouteSwitch();
+                    } else if (frame.startsWith(CompanionUiState)) {
+                        updateAuroraCompanionState(m_Window, frame.mid(sizeof(CompanionUiState) - 1));
+                    } else if (line == ReconfigureDenied) {
                         notifyAuroraPlaybackReconfigurationDenied(m_Window);
                     } else {
                         routeSwitchInput.fd = -1;
                         denyRouteSwitch();
                     }
-                }
+                });
             }
+            OPENSSL_cleanse(bytes, sizeof(bytes));
         }
 #endif
 #if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
@@ -2458,7 +2463,9 @@ void Session::execInternal()
             DWORD available = 0;
             char bytes[128];
             DWORD size = 0;
-            if (PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &available, nullptr) && available &&
+            if (!PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &available, nullptr)) {
+                unlockInput.cancel();
+            } else if (available &&
                 ReadFile(stdinHandle, bytes, qMin(available, DWORD(sizeof(bytes))), &size, nullptr)) {
                 const auto displayCommand = [](Aurora::DisplayControlReader::Command command,
                                                uint32_t first, uint32_t second, uint32_t third) {
@@ -2482,25 +2489,18 @@ void Session::execInternal()
                     }
                 };
                 for (DWORD index = 0; index < size; ++index) {
-                    const char byte = bytes[index];
-                    if (byte == '\n') {
-                        if (!discardControlLine) {
-                            if (controlLine.startsWith(Aurora::StreamSession::PairedControlRequest)) {
-                                runPairedControl(controlLine);
-                            } else {
-                                controlLine += '\n';
-                                displayControl.feed({controlLine.constData(), static_cast<size_t>(controlLine.size())}, displayCommand);
-                            }
+                    unlockInput.feed(bytes[index], inputActive() && embedded.videoRevealed(), [&](const QByteArray &frame) {
+                        if (frame.startsWith(Aurora::StreamSession::PairedControlRequest)) {
+                            runPairedControl(frame);
+                        } else {
+                            const auto line = frame + '\n';
+                            displayControl.feed({line.constData(), static_cast<size_t>(line.size())}, displayCommand);
                         }
-                        controlLine.clear();
-                        discardControlLine = false;
-                    } else if (!discardControlLine) {
-                        if (controlLine.size() == Aurora::StreamSession::PairedControlRequestLimit)
-                            discardControlLine = true;
-                        else
-                            controlLine += byte;
-                    }
+                    });
                 }
+                OPENSSL_cleanse(bytes, sizeof(bytes));
+            } else if (available) {
+                unlockInput.cancel();
             }
         }
         if (isEmbedded) {
@@ -2518,6 +2518,9 @@ void Session::execInternal()
         }
 #endif
 #ifdef AURORA_STREAM_RUNTIME
+#if defined(Q_OS_DARWIN) || defined(Q_OS_WIN32)
+        unlockInput.advance(inputActive());
+#endif
         uint32_t presentedFrame;
         if (m_AuroraDisplayOffered && !m_TransportLost && m_VideoDecoder &&
             (!m_AuroraPreparedVideoFormat || m_AuroraVideoDecoderReady) &&
@@ -2564,6 +2567,9 @@ void Session::execInternal()
             eventTimeout = 16;
 #endif
 #ifdef AURORA_STREAM_RUNTIME
+#if defined(Q_OS_DARWIN) || defined(Q_OS_WIN32)
+        if (unlockInput.pending()) eventTimeout = 16;
+#endif
         if (m_AuroraDisplayBarrier.pending()) eventTimeout = 16;
 #endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
@@ -2719,6 +2725,12 @@ void Session::execInternal()
                 m_InputHandler->notifyFocusLost();
                 break;
             case SDL_WINDOWEVENT_FOCUS_GAINED:
+#if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
+                if (routeSwitchInput.fd >= 0) {
+                    std::puts(Aurora::StreamSession::PlaybackActivated);
+                    std::fflush(stdout);
+                }
+#endif
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted = false;
                 }
@@ -3025,6 +3037,9 @@ void Session::execInternal()
     }
 
 DispatchDeferredCleanup:
+#if defined(AURORA_STREAM_RUNTIME) && (defined(Q_OS_WIN32) || defined(Q_OS_DARWIN))
+    unlockInput.cancel();
+#endif
 #if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
     pairedControlCancelled->store(true, std::memory_order_relaxed);
 #endif
