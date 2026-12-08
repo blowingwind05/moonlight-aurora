@@ -9,6 +9,7 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <array>
+#include <cstring>
 
 // Owned by one SDL playback loop. Teardown cancels both delayed input events.
 class AuroraUnlockInput {
@@ -20,10 +21,27 @@ class AuroraUnlockInput {
     bool discard_ = false;
     enum class Stage { Ready, Text, Enter, Done } stage_ = Stage::Ready;
     QDeadlineTimer delay_;
+    void (*const acknowledge_)(const char*);
+
+    bool isUnlockFrame() const {
+        return used_ >= PrefixSize &&
+            std::memcmp(line_.data(), Aurora::StreamSession::UnlockInputPrefix, PrefixSize) == 0;
+    }
 
     void wipeLine() {
         OPENSSL_cleanse(line_.data(), used_);
         used_ = 0;
+    }
+
+    void wipeSecret() {
+        OPENSSL_cleanse(secret_.data(), secret_.size());
+        length_ = 0;
+    }
+
+    void finish(bool delivered) {
+        stage_ = Stage::Done;
+        acknowledge_(delivered ? Aurora::StreamSession::UnlockInputDelivered
+                               : Aurora::StreamSession::UnlockInputRejected);
     }
 
     bool decode(const char *encoded, int size) {
@@ -56,15 +74,17 @@ class AuroraUnlockInput {
         return LiSendKeyboardEvent(key, KEY_ACTION_UP, 0) == 0;
     }
 public:
-    AuroraUnlockInput() = default;
+    explicit AuroraUnlockInput(void (*acknowledge)(const char*)) : acknowledge_(acknowledge) {}
     AuroraUnlockInput(const AuroraUnlockInput &) = delete;
     ~AuroraUnlockInput() { cancel(); }
 
     void cancel() {
+        const bool incompleteUnlock = isUnlockFrame();
         wipeLine();
-        OPENSSL_cleanse(secret_.data(), secret_.size());
-        length_ = 0;
-        stage_ = Stage::Done;
+        wipeSecret();
+        if (pending()) finish(false);
+        else stage_ = Stage::Done;
+        if (incompleteUnlock) acknowledge_(Aurora::StreamSession::UnlockInputRejected);
     }
 
     template<class Command>
@@ -72,12 +92,16 @@ public:
         if (byte != '\n') {
             if (discard_) return;
             if (used_ < int(line_.size())) line_[used_++] = byte;
-            else { discard_ = true; wipeLine(); }
+            else {
+                discard_ = true;
+                const bool unlock = isUnlockFrame();
+                wipeLine();
+                if (unlock) acknowledge_(Aurora::StreamSession::UnlockInputRejected);
+            }
             return;
         }
         if (!discard_) {
-            const auto frame = QByteArray::fromRawData(line_.data(), used_);
-            if (frame.startsWith(Aurora::StreamSession::UnlockInputPrefix)) {
+            if (isUnlockFrame()) {
                 if (active && stage_ == Stage::Ready) {
                     const bool decoded = decode(line_.data() + PrefixSize, used_ - PrefixSize);
                     wipeLine();
@@ -85,12 +109,15 @@ public:
                         stage_ = Stage::Text;
                         delay_.setRemainingTime(450, Qt::PreciseTimer);
                     } else {
-                        OPENSSL_cleanse(secret_.data(), secret_.size());
-                        length_ = 0;
+                        wipeSecret();
+                        acknowledge_(Aurora::StreamSession::UnlockInputRejected);
                     }
+                } else {
+                    wipeLine();
+                    acknowledge_(Aurora::StreamSession::UnlockInputRejected);
                 }
             } else if (used_ <= Aurora::StreamSession::PairedControlRequestLimit) {
-                command(frame);
+                command(QByteArray::fromRawData(line_.data(), used_));
             }
         }
         wipeLine();
@@ -100,17 +127,23 @@ public:
     bool pending() const { return stage_ == Stage::Text || stage_ == Stage::Enter; }
     void advance(bool active) {
         if (!pending()) return;
-        if (!active) { cancel(); return; }
+        if (!active) {
+            wipeSecret();
+            finish(false);
+            return;
+        }
         if (!delay_.hasExpired()) return;
         if (stage_ == Stage::Text) {
             const int result = LiSendUtf8TextEvent(reinterpret_cast<const char *>(secret_.data()), length_);
-            OPENSSL_cleanse(secret_.data(), secret_.size());
-            length_ = 0;
-            stage_ = result == 0 ? Stage::Enter : Stage::Done;
+            wipeSecret();
+            if (result != 0) {
+                finish(false);
+                return;
+            }
+            stage_ = Stage::Enter;
             delay_.setRemainingTime(80, Qt::PreciseTimer);
         } else {
-            tap(0x0d); // Return
-            stage_ = Stage::Done;
+            finish(tap(0x0d)); // Return
         }
     }
 };

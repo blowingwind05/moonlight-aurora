@@ -130,13 +130,14 @@ public:
 
 #ifdef AURORA_STREAM_RUNTIME
     bool hasPinnedServerInfo() const { return m_PinnedServerInfo; }
+    int lastHttpStatus() const { return m_LastHttpStatus; }
     QString getAuroraPairedServerInfo(const QSslConfiguration& clientIdentity);
     void setAuroraPairedControlDeadline(QDeadlineTimer deadline, std::function<bool()> cancelled);
 #endif
 
     static
     void
-    verifyResponseStatus(QString xml);
+    verifyResponseStatus(QString xml, bool logFailure = true);
 
     static
     QString
@@ -251,6 +252,7 @@ private:
 #ifdef AURORA_STREAM_RUNTIME
     bool m_PinnedServerInfo = false;
     QDeadlineTimer m_AuroraControlDeadline{QDeadlineTimer::Forever};
+    int m_LastHttpStatus = 0;
     std::function<bool()> m_AuroraControlCancelled;
 #endif
     bool m_ExactEndpoint;

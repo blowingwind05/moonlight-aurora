@@ -2452,7 +2452,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         privacy->state = mode == PrivacyState::Off ? AuroraPrivacyState::Off :
             mode == PrivacyState::On ? AuroraPrivacyState::On :
             mode == PrivacyState::DisplayOff ? AuroraPrivacyState::DisplayOff :
-            mode == PrivacyState::Unsupported ? AuroraPrivacyState::Unsupported : AuroraPrivacyState::Unavailable;
+            mode == PrivacyState::Unsupported ? AuroraPrivacyState::Unsupported :
+            mode == PrivacyState::Unavailable ? AuroraPrivacyState::Unavailable : AuroraPrivacyState::Unknown;
         privacy->busy = core.privacy().busy();
         privacy->displayBusy = core.display().blocksPlaybackReplacement();
     }

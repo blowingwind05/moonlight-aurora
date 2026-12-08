@@ -250,7 +250,7 @@ QString NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail, const QSslConf
                                                 logLevel,
                                                 clientIdentity);
             // Throws if the request failed
-            verifyResponseStatus(serverInfo);
+            verifyResponseStatus(serverInfo, !clientIdentity);
 #ifdef AURORA_STREAM_RUNTIME
             m_PinnedServerInfo = true;
 #endif
@@ -370,7 +370,7 @@ NvHTTP::startApp(QString verb,
                                    auroraQuery + LiGetLaunchUrlQueryParameters(),
                                    LAUNCH_TIMEOUT_MS);
 
-    qInfo() << "Launch response:" << response;
+    qInfo() << verb << "response received";
 
     // Throws if the request failed
     verifyResponseStatus(response);
@@ -472,7 +472,7 @@ NvHTTP::getAppList()
 }
 
 void
-NvHTTP::verifyResponseStatus(QString xml)
+NvHTTP::verifyResponseStatus(QString xml, bool logFailure)
 {
     QXmlStreamReader xmlReader(xml);
 
@@ -492,7 +492,7 @@ NvHTTP::verifyResponseStatus(QString xml)
             else
             {
                 QString statusMessage = xmlReader.attributes().value("status_message").toString();
-                if (statusCode != 401) {
+                if (logFailure && statusCode != 401) {
                     // 401 is expected for unpaired PCs when we fetch serverinfo over HTTPS
                     qWarning() << "Request failed:" << statusCode << statusMessage;
                 }
@@ -576,7 +576,7 @@ QByteArray NvHTTP::sendAuroraPrivacy(const QString& action, const QSslConfigurat
 
     bool notFound = false;
     QScopedPointer<QNetworkReply> reply(openAuroraPairedPost("aurora-session-privacy", "action=" + action,
-        clientIdentity, AURORA_PAIRED_RESPONSE_LIMIT, action == "status" ? &notFound : nullptr));
+        clientIdentity, AURORA_PAIRED_RESPONSE_LIMIT, &notFound));
     if (notFound) {
         return QByteArrayLiteral("unsupported");
     }
@@ -606,6 +606,7 @@ QByteArray NvHTTP::sendAuroraDisplayControl(const QString& action, const QString
         query, clientIdentity, maxResponse, &notFound));
     // A pinned 404 from an older host confirms that it did not handle the request.
     if (createsWithId && notFound) {
+        qInfo() << "session-displays-v2 create unsupported http 404";
         notFound = false;
         reply.reset(openAuroraPairedPost(QStringLiteral("aurora-session-displays"),
             operation, clientIdentity, maxResponse, &notFound));
@@ -826,6 +827,9 @@ NvHTTP::openConnection(QUrl baseUrl,
 {
     // Port must be set
     Q_ASSERT(baseUrl.port(0) != 0);
+#ifdef AURORA_STREAM_RUNTIME
+    m_LastHttpStatus = 0;
+#endif
 #ifdef AURORA_STREAM_HOST_IDENTITY
     if (qEnvironmentVariableIsSet("AURORA_GAMESTREAM_HOST_CERTIFICATE_SHA256")) {
         const auto expected = qgetenv("AURORA_GAMESTREAM_HOST_CERTIFICATE_SHA256");
@@ -919,6 +923,7 @@ NvHTTP::openConnection(QUrl baseUrl,
     if (maxBytes > 0) {
         connect(reply, &QIODevice::readyRead, reply, [reply, maxBytes]() {
             if (reply->bytesAvailable() > maxBytes) {
+                reply->setProperty("auroraResponseTooLarge", true);
                 reply->abort();
             }
         });
@@ -963,15 +968,18 @@ NvHTTP::openConnection(QUrl baseUrl,
         QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
     }
     if (logLevel >= NvLogLevel::NVLL_VERBOSE) {
-        qInfo() << "Executing request:" << url.toString();
+        qInfo() << "Executing request:" << command;
     }
     loop.exec(QEventLoop::ExcludeUserInputEvents);
+#ifdef AURORA_STREAM_RUNTIME
+    m_LastHttpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+#endif
 
     // Abort the request if it timed out
     if (!reply->isFinished())
     {
         if (logLevel >= NvLogLevel::NVLL_ERROR) {
-            qWarning() << "Aborting timed out request for" << url.toString();
+            qWarning() << "Aborting timed out request for" << command;
         }
         reply->abort();
     }
@@ -992,6 +1000,10 @@ NvHTTP::openConnection(QUrl baseUrl,
 
     if (pairedNotFound && *pairedNotFound) {
         return reply;
+    }
+    if (reply->property("auroraResponseTooLarge").toBool()) {
+        delete reply;
+        throw GfeHttpResponseException(400, "Response exceeds size limit");
     }
 
     // Display control can return an authenticated topology together with a rejection.

@@ -10,6 +10,7 @@
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QDeadlineTimer>
+#include <QDebug>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QImageReader>
@@ -95,24 +96,32 @@ static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, con
                                           SessionCommandOutcome* outcome = nullptr, bool binaryImage = false)
 {
     const auto cancelled = [&] { return !live || (requestLive && !*requestLive); };
-    if (cancelled() || !target.isValid() || !QCoreApplication::instance() || QCoreApplication::closingDown()) return {};
-
     const QDeadlineTimer deadline(timeoutMs, Qt::PreciseTimer);
+    // All callers supply a fixed command. Options can contain credentials or file paths.
+    const auto failure = [&](const char* reason) -> QByteArray {
+        qWarning() << command << reason << "timeout-ms" << timeoutMs;
+        return {};
+    };
+    if (cancelled()) return failure("cancelled");
+    if (!target.isValid() || !QCoreApplication::instance() || QCoreApplication::closingDown())
+        return failure("unavailable");
     if (outcome) outcome->started = true;
     const auto arguments = QStringList{command, target.endpoint, target.uuid} + options;
     // QThreadPool worker threads initialize their Qt event dispatcher lazily when QEventLoop is constructed.
     QEventLoop ensureEventDispatcher;
     // Choose the legacy entry before dispatch so a lost response cannot replay a write.
-    auto result = QAbstractEventDispatcher::instance()
+    const bool inProcess = QAbstractEventDispatcher::instance() != nullptr;
+    auto result = inProcess
         ? runAuroraPairedControl(arguments, binaryImage, deadline, cancelled)
         : runLegacyPairedControl(arguments, binaryImage, deadline, maxOutput + 2, cancelled);
-    if (deadline.hasExpired() || cancelled()) return {};
     if (outcome) outcome->exitCode = result.exitCode;
+    if (cancelled()) return failure("cancelled");
+    if (deadline.hasExpired()) return failure("timeout");
     auto output = std::move(result.output);
-    if (result.exitCode != 0) return {};
+    if (result.exitCode != 0) return inProcess ? QByteArray{} : failure("request-failed");
     if (binaryImage && output.startsWith("png\n"))
-        return output.size() <= maxOutput ? output : QByteArray{};
-    if (output.contains('\0')) return {};
+        return output.size() <= maxOutput ? output : failure("invalid-response");
+    if (output.contains('\0')) return failure("invalid-response");
 
     if (output.endsWith("\r\n")) {
         output.chop(2);
@@ -120,8 +129,9 @@ static QByteArray runAuroraSessionCommand(const AuroraPrivacyTarget& target, con
         output.chop(1);
     }
     if (output.size() > maxOutput || output.contains('\r') || output.contains('\n')) {
-        return {};
+        return failure("invalid-response");
     }
+    if (!inProcess && output == "unsupported") failure("unsupported");
     return output;
 }
 
@@ -149,16 +159,16 @@ QByteArray runAuroraSessionSafetyCommand(const AuroraPrivacyTarget& target, cons
 AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, AuroraPrivacyOperation operation,
                                           const std::atomic<bool>& live, const std::atomic<bool>* requestLive)
 {
-    if (!live || !target.isValid()) {
-        return AuroraPrivacyState::Unavailable;
-    }
-
     const char* verb = "status";
     switch (operation) {
     case AuroraPrivacyOperation::Status: break;
     case AuroraPrivacyOperation::Enable: verb = "on"; break;
     case AuroraPrivacyOperation::Disable: verb = "off"; break;
     case AuroraPrivacyOperation::DisplayOff: verb = "display-off"; break;
+    }
+    if (!live || !target.isValid()) {
+        qWarning() << "session-privacy" << verb << (!live ? "cancelled" : "unavailable");
+        return AuroraPrivacyState::Unavailable;
     }
     const auto output = runAuroraSessionCommand(target, QStringLiteral("privacy"),
         {QString::fromLatin1(verb)}, 16, live,
@@ -168,6 +178,7 @@ AuroraPrivacyState runAuroraPrivacyCommand(const AuroraPrivacyTarget& target, Au
     if (output == "display-off") return AuroraPrivacyState::DisplayOff;
     if (output == "unavailable") return AuroraPrivacyState::Unavailable;
     if (output == "unsupported") return AuroraPrivacyState::Unsupported;
+    if (!output.isEmpty()) qWarning() << "session-privacy unexpected-mode";
     return AuroraPrivacyState::Error;
 }
 
@@ -219,20 +230,25 @@ AuroraPrivacyAppearanceReply runAuroraPrivacyAppearance(const AuroraPrivacyTarge
     if (!read && reply == "saved-live") return {State::SavedLive, {}};
     if (read && reply == "default") return {State::Default, {}};
     if (read && reply.startsWith("png\n")) {
+        const auto invalidImage = []() -> AuroraPrivacyAppearanceReply {
+            qWarning() << "privacy-appearance invalid-image";
+            return {};
+        };
         const auto png = reply.mid(4);
         if (png.size() > AuroraPrivacyArtwork::MaxEncodedBytes ||
-            !png.startsWith(QByteArray::fromHex("89504e470d0a1a0a"))) return {};
+            !png.startsWith(QByteArray::fromHex("89504e470d0a1a0a"))) return invalidImage();
         QBuffer buffer;
         buffer.setData(png);
-        if (!buffer.open(QIODevice::ReadOnly)) return {};
+        if (!buffer.open(QIODevice::ReadOnly)) return invalidImage();
         QImageReader reader(&buffer, "png");
         const auto size = reader.size();
         if (size.isEmpty() || qMax(size.width(), size.height()) > AuroraPrivacyArtwork::MaxImageEdge ||
-            reader.read().isNull()) return {};
+            reader.read().isNull()) return invalidImage();
         return {State::Image, png};
     }
     // The paired control uses the same exit status for a rejected request and
     // a lost response after submission. Only its preflight exits are definitive.
+    if (!reply.isEmpty()) qWarning() << "privacy-appearance unexpected-status";
     if (!read && outcome.started && outcome.exitCode != 2 && outcome.exitCode != 3 && outcome.exitCode != 5)
         return {State::Unconfirmed, {}};
     return {};

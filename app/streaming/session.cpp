@@ -1,6 +1,8 @@
 #include "session.h"
 #if defined(AURORA_STREAM_RUNTIME) && (defined(Q_OS_WIN32) || defined(Q_OS_DARWIN))
 #include "aurora-unlock-input.h"
+#include <QScopeGuard>
+#include <cstdio>
 #endif
 #ifdef AURORA_STREAM_RUNTIME
 #include "aurora-connection-details.h"
@@ -32,7 +34,7 @@
 #include "aurora-session-privacy.h"
 #include "aurora-session-toolbar.h"
 
-#include <cstdio>
+#include <cerrno>
 #include <cstring>
 #include <poll.h>
 #include <unistd.h>
@@ -2283,7 +2285,10 @@ void Session::execInternal()
 #endif
 #ifdef AURORA_STREAM_RUNTIME
 #if defined(Q_OS_DARWIN) || defined(Q_OS_WIN32)
-    AuroraUnlockInput unlockInput;
+    AuroraUnlockInput unlockInput([](const char* line) {
+        std::puts(line);
+        std::fflush(stdout);
+    });
     const auto inputActive = [this] { return m_StreamConfig.requireEncryption && !m_TransportLost.load(); };
 #endif
     m_AuroraDisplayThread = SDL_ThreadID();
@@ -2423,8 +2428,9 @@ void Session::execInternal()
                 continue;
             }
             char bytes[128];
+            const auto wipeBytes = qScopeGuard([&] { OPENSSL_cleanse(bytes, sizeof(bytes)); });
             const ssize_t count = read(routeSwitchInput.fd, bytes, sizeof(bytes));
-            if (count == 0) {
+            if (count == 0 || (count < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
                 routeSwitchInput.fd = -1;
                 unlockInput.cancel();
             }
@@ -2442,11 +2448,11 @@ void Session::execInternal()
                         notifyAuroraPlaybackReconfigurationDenied(m_Window);
                     } else {
                         routeSwitchInput.fd = -1;
+                        unlockInput.cancel();
                         denyRouteSwitch();
                     }
                 });
             }
-            OPENSSL_cleanse(bytes, sizeof(bytes));
         }
 #endif
 #if defined(Q_OS_WIN32) && defined(AURORA_STREAM_RUNTIME)
@@ -2462,6 +2468,7 @@ void Session::execInternal()
             }
             DWORD available = 0;
             char bytes[128];
+            const auto wipeBytes = qScopeGuard([&] { OPENSSL_cleanse(bytes, sizeof(bytes)); });
             DWORD size = 0;
             if (!PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &available, nullptr)) {
                 unlockInput.cancel();
@@ -2498,7 +2505,6 @@ void Session::execInternal()
                         }
                     });
                 }
-                OPENSSL_cleanse(bytes, sizeof(bytes));
             } else if (available) {
                 unlockInput.cancel();
             }

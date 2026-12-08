@@ -67,6 +67,7 @@
 #ifdef AURORA_STREAM_RUNTIME
 #include <QAbstractEventDispatcher>
 #include <QEventLoop>
+#include <QScopeGuard>
 #if defined(Q_OS_WIN32)
 #include <fcntl.h>
 #include <io.h>
@@ -396,8 +397,14 @@ static int runAuroraClientProof(int argc, char** argv)
     return fflush(stdout) == 0 ? 0 : 3;
 }
 
-AuroraPairedControlResult runAuroraPairedControl(const QStringList& args, bool binaryImage,
-                                                QDeadlineTimer deadline, std::function<bool()> cancelled)
+struct PairedControlDiagnostic {
+    QString action;
+    int httpStatus = 0;
+    const char* outcome = nullptr;
+};
+
+static AuroraPairedControlResult executePairedControl(const QStringList& args, bool binaryImage,
+    QDeadlineTimer deadline, const std::function<bool()>& cancelled, PairedControlDiagnostic& diagnostic)
 {
     if (std::any_of(args.cbegin(), args.cend(), [](const QString& arg) { return arg.contains(QChar::Null); }))
         return {2, {}};
@@ -471,6 +478,9 @@ AuroraPairedControlResult runAuroraPairedControl(const QStringList& args, bool b
         return {2, "Invalid Aurora " + command.toUtf8() + " endpoint, host UUID, or action."};
     }
     const NvAddress target(address, static_cast<uint16_t>(port));
+    // Actions have passed the command's allowlist. Omit the numeric value from gain writes.
+    diagnostic.action = safety && action.startsWith(QLatin1String("gain-")) && action != QLatin1String("gain-status")
+        ? QStringLiteral("gain-set") : action;
     const auto relay = NvHTTP::gameStreamRelayAddress();
     const auto relayUuid = qEnvironmentVariable("AURORA_GAMESTREAM_HOST_UUID");
     if ((!relay.isNull() && (!(relay == target) || uuid.compare(relayUuid, Qt::CaseInsensitive) != 0)) ||
@@ -499,6 +509,7 @@ AuroraPairedControlResult runAuroraPairedControl(const QStringList& args, bool b
     }
     try {
         NvHTTP http(target, static_cast<uint16_t>(httpsPort), certificate, true);
+        const auto captureStatus = qScopeGuard([&] { diagnostic.httpStatus = http.lastHttpStatus(); });
         http.setAuroraPairedControlDeadline(deadline, cancelled);
         const auto verifyPairedHost = [&http, &uuid, &clientIdentity] {
             const auto info = http.getAuroraPairedServerInfo(clientIdentity);
@@ -558,12 +569,64 @@ AuroraPairedControlResult runAuroraPairedControl(const QStringList& args, bool b
         return {0, "accepted"};
     }
     catch (const GfeHttpResponseException& error) {
+        diagnostic.outcome = error.getStatusCode() == 401 ? "authentication-failed" : "invalid-response";
         return {4, "Aurora " + command.toUtf8() + (error.getStatusCode() == 401 ?
             " host certificate did not match." : " request was not accepted by the host.")};
     }
-    catch (const QtNetworkReplyException&) {
+    catch (const QtNetworkReplyException& error) {
+        diagnostic.outcome = error.getError() == QNetworkReply::TimeoutError ? "timeout" : "transport-failed";
         return {4, "Aurora " + command.toUtf8() + " request failed or the host is unavailable."};
     }
+}
+
+AuroraPairedControlResult runAuroraPairedControl(const QStringList& args, bool binaryImage,
+                                                QDeadlineTimer deadline, std::function<bool()> cancelled)
+{
+    QElapsedTimer timer;
+    timer.start();
+    PairedControlDiagnostic diagnostic;
+    auto result = executePairedControl(args, binaryImage, deadline, cancelled, diagnostic);
+    auto outcome = diagnostic.outcome;
+    const auto command = args.value(0);
+    const bool safety = command == QLatin1String("session-safety");
+    const auto action = args.value(safety ? 4 : 3);
+    const char* name;
+    if (command == QLatin1String("privacy")) name = "session-privacy";
+    else if (command == QLatin1String("privacy-appearance")) name = "privacy-appearance";
+    else if (command == QLatin1String("display-control")) name = "session-displays";
+    else if (command == QLatin1String("bitrate")) name = "video-bitrate";
+    else if (safety) name = action.startsWith(QLatin1String("gain-")) ? "audio-gain" : "session-safety";
+    else return result;
+
+    if (cancelled && cancelled()) outcome = "cancelled";
+    else if (deadline.hasExpired()) outcome = "timeout";
+    else if (result.exitCode != 0 && !outcome) outcome = "request-failed";
+    else if (result.exitCode == 0) {
+        // Only literal labels may reach the logger. Other replies can contain images,
+        // display names, or session identifiers.
+        for (const char* label : {"unsupported", "unavailable", "failed", "rejected", "busy", "stale", "expired"}) {
+            if (result.output == label) {
+                outcome = label;
+                break;
+            }
+        }
+        if (!outcome && command == QLatin1String("privacy") && action != QLatin1String("status") &&
+                result.output != action.toLatin1())
+            outcome = "unexpected-mode";
+        if (!outcome && command == QLatin1String("display-control")) {
+            const auto status = AuroraDisplayControls::snapshot(result.output).value(QStringLiteral("status")).toString();
+            if (status != QLatin1String("ok") && status != QLatin1String("pending"))
+                outcome = "unexpected-status";
+        }
+    }
+    if (outcome) {
+        auto log = qWarning();
+        log << name << outcome;
+        if (!diagnostic.action.isEmpty()) log << diagnostic.action;
+        if (diagnostic.httpStatus) log << "http" << diagnostic.httpStatus;
+        log << "elapsed-ms" << timer.elapsed();
+    }
+    return result;
 }
 
 static int runAuroraPairedCommand(int argc, char** argv)

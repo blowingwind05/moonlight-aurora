@@ -196,6 +196,7 @@ private:
             const auto reply = runAuroraDisplayCommand(session.target, display.operation,
                 id ? QString::number(id) : QString(), session.live, format.valid() ? format.arguments() : QStringList{}, &live);
             if (reply == "unsupported") return {Status::CapabilityUnavailable};
+            if (reply.isEmpty()) return {Status::Unconfirmed};
             Result result{Status::DisplayReported};
             result.displaySnapshot = reply;
             return result;
