@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -38,11 +37,18 @@ namespace {
     constexpr CGFloat FloatingButtonSize = 40;
     constexpr CGFloat FloatingButtonRadius = 13;
     constexpr CGFloat FloatingButtonInset = 14;
+    constexpr CGFloat FloatingButtonPeek = 14 / FloatingButtonSize;
+    constexpr CGFloat FloatingControlGap = 8;
     NSString* const ControlCenterSymbol = @"AuroraSessionControlCenter";
     NSString* const ContextItem = @"AuroraSessionContext";
     NSString* const ActionsItem = @"AuroraSessionActions";
     bool qtTitleVisible = false;
     bool qtAppearanceVisible = false;
+
+    AuroraFloatingRect floatingRect(NSRect rect)
+    {
+        return {{rect.origin.x, rect.origin.y}, {rect.size.width, rect.size.height}};
+    }
 
     bool playbackReconfigurationKey(const QByteArray& key)
     {
@@ -361,6 +367,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)showLabel:(BOOL)show;
 - (CGFloat)preferredWidth;
 - (void)markMenuOpen:(BOOL)open;
+- (NSTrackingAreaOptions)trackingActivity;
 - (NSColor*)buttonFillColor;
 - (void)drawButtonBackground;
 @end
@@ -452,6 +459,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 
 - (NSView*)hitTest:(NSPoint)point { return [super hitTest:point] ? self : nil; }
 
+- (NSTrackingAreaOptions)trackingActivity { return NSTrackingActiveInKeyWindow; }
+
 - (void)updateTrackingAreas
 {
     [super updateTrackingAreas];
@@ -460,7 +469,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
         [_tracking release];
     }
     _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
-        options:NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect | NSTrackingActiveInKeyWindow
+        options:NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect | [self trackingActivity]
         owner:self userInfo:nil];
     [self addTrackingArea:_tracking];
 }
@@ -535,27 +544,34 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 }
 @end
 
-@interface AuroraFloatingControlsButton : AuroraToolbarButton
+@interface AuroraFloatingControlsButton : AuroraToolbarButton {
+    NSPoint _pressPoint;
+    NSPoint _pressOrigin;
+    BOOL _pressed;
+    BOOL _dragging;
+}
+- (BOOL)dragging;
+- (BOOL)keepsOrbRevealed;
+- (void)resetInteraction;
 @end
 
-@implementation AuroraFloatingControlsButton
-- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
+@interface AuroraFloatingPanel : NSPanel
+@end
 
-- (void)resetCursorRects
+@implementation AuroraFloatingPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (void)resignKeyWindow
 {
-    [self addCursorRect:self.bounds cursor:NSCursor.arrowCursor];
+    [super resignKeyWindow];
+    NSView* view = self.contentView;
+    if ([view isKindOfClass:AuroraFloatingControlsButton.class])
+        [(AuroraFloatingControlsButton*)view showKeyboardFocus:NO];
 }
 
-- (CGFloat)keyboardFocusRadius { return FloatingButtonRadius - 2; }
-
-- (void)drawButtonBackground
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen*)screen
 {
-    auto* shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
-                                                 xRadius:FloatingButtonRadius yRadius:FloatingButtonRadius];
-    [([self buttonFillColor] ?: rgb(0xf7f9fd)) setFill];
-    [shape fill];
-    [rgb(0xc6d1e0) setStroke];
-    [shape stroke];
+    // Stowing deliberately puts part of the borderless panel beyond the screen edge.
+    return frame;
 }
 @end
 
@@ -755,7 +771,10 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     std::shared_ptr<AuroraSessionPrivacy> privacy;
 @private
     NSWindow* _window;  // Owned by SDL. The native window retains this controller.
-    NSPanel* _floatingPanel;
+    AuroraFloatingPanel* _floatingPanel;
+    AuroraFloatingDock _floatingDock;
+    NSTimer* _floatingStowTimer;
+    BOOL _floatingStowed;
     AuroraToolbarGroup* _context;
     AuroraToolbarGroup* _actions;
     NSTextField* _device;
@@ -779,13 +798,13 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     std::bitset<256> _appearanceMouseButtons;
     int _appearanceSaveRequest;
     std::unique_ptr<Aurora::MacSessionControlTransport> _transport;
-    std::optional<bool> _lastFullscreenForPreference;
     NSButton* _fullscreenButton;
     NSHashTable* _originalFullscreenTarget;
     SEL _originalFullscreenAction;
     NSView* _controlAnchor;
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
+    NSMenu* _displayMenu; // Borrowed for the duration of AppKit's popup tracking loop.
     NSTitlebarAccessoryViewController* _qtTitleSpacer;
     QVariantMap _pendingPreferences; // One playback adjustment can be in flight at a time.
     QElapsedTimer _qtTitleProbe;
@@ -822,6 +841,10 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)setVideoWidth:(int)width height:(int)height fullscreen:(BOOL)fullscreen;
 - (void)showFullscreenControls:(BOOL)visible;
 - (void)positionFullscreenControls;
+- (void)dragFloatingOrbToScreenOrigin:(NSPoint)origin;
+- (void)snapFloatingOrbToEdge;
+- (void)revealFloatingOrbAnimated:(BOOL)animated;
+- (void)armFloatingStowTimer;
 - (BOOL)fullscreenTransitioning;
 - (void)beginFullscreenRequest;
 - (void)finishFullscreenRequest:(BOOL)accepted;
@@ -841,6 +864,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)playbackReconfigurationDenied;
 - (void)confirmInputSetting:(AuroraToolbarAction)action enabled:(BOOL)enabled;
 - (void)closeControlCenter;
+- (void)showControls:(AuroraToolbarButton*)sender;
 - (void)positionControlCenter;
 - (NSRect)controlCenterBounds;
 - (void)openPrivacyAppearance:(id)sender;
@@ -855,6 +879,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)requestSessionSafety:(const QString&)option enabled:(BOOL)enabled;
 - (void)requestDisplay:(const QString&)operation id:(const QString&)id;
 - (void)showDisplaysFrom:(const QRectF&)rect;
+- (void)updateDisplayMenu;
+- (void)refreshDisplayList;
 - (void)selectDisplayFromMenu:(NSMenuItem*)sender;
 - (void)removeDisplayFromMenu:(NSMenuItem*)sender;
 - (void)createDisplayFromMenu:(NSMenuItem*)sender;
@@ -871,6 +897,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)setCompanionState:(const QVariantMap&)state;
 - (void)publishControlCenterState;
 - (void)resizeQtControlCenter;
+- (BOOL)updateQtControlCenterLimits;
 - (void)closeControlsAndRestoreFocus;
 - (void)requestControlSetting:(const QString&)key value:(const QString&)value;
 - (void)requestControlBitrate:(int)kbps;
@@ -879,6 +906,115 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)finishControlSetting:(const QString&)error;
 - (void)cancelControlSettings;
 - (void)dispatchControlAction:(AuroraToolbarAction)action;
+@end
+
+@implementation AuroraFloatingControlsButton
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
+- (NSTrackingAreaOptions)trackingActivity { return NSTrackingActiveAlways; }
+- (BOOL)dragging { return _dragging; }
+
+- (BOOL)keepsOrbRevealed
+{
+    return _pressed || (_showsKeyboardFocus && self.window.keyWindow && self.window.firstResponder == self);
+}
+
+- (void)resetInteraction
+{
+    _pressed = NO;
+    _dragging = NO;
+    [self highlight:NO];
+    [self showKeyboardFocus:NO];
+    [super mouseExited:nil];
+}
+
+- (void)mouseEntered:(NSEvent*)event
+{
+    [super mouseEntered:event];
+    [(AuroraSessionToolbarController*)self.target revealFloatingOrbAnimated:YES];
+}
+
+- (void)mouseExited:(NSEvent*)event
+{
+    [super mouseExited:event];
+    [(AuroraSessionToolbarController*)self.target armFloatingStowTimer];
+}
+
+- (void)showKeyboardFocus:(BOOL)visible
+{
+    if (_showsKeyboardFocus == visible) return;
+    [super showKeyboardFocus:visible];
+    auto* controller = (AuroraSessionToolbarController*)self.target;
+    if (visible) [controller revealFloatingOrbAnimated:YES];
+    else [controller armFloatingStowTimer];
+}
+
+- (void)mouseDown:(NSEvent*)event
+{
+    if (!self.enabled) return;
+    _pressed = YES;
+    _dragging = NO;
+    _pressPoint = NSEvent.mouseLocation;
+    auto* controller = (AuroraSessionToolbarController*)self.target;
+    [controller revealFloatingOrbAnimated:NO];
+    _pressOrigin = self.window.frame.origin;
+    [self showKeyboardFocus:NO];
+    [self highlight:YES];
+}
+
+- (void)mouseDragged:(NSEvent*)event
+{
+    if (!_pressed) return;
+    const NSPoint mouse = NSEvent.mouseLocation;
+    const CGFloat dx = mouse.x - _pressPoint.x;
+    const CGFloat dy = mouse.y - _pressPoint.y;
+    if (!_dragging && dx * dx + dy * dy < 25) return;
+    auto* controller = (AuroraSessionToolbarController*)self.target;
+    if (!_dragging) {
+        _dragging = YES;
+        [self highlight:NO];
+        [controller closeControlCenter];
+    }
+    [controller dragFloatingOrbToScreenOrigin:NSMakePoint(_pressOrigin.x + dx, _pressOrigin.y + dy)];
+}
+
+- (void)mouseUp:(NSEvent*)event
+{
+    if (!_pressed) return;
+    [self mouseDragged:event];
+    const BOOL dragged = _dragging;
+    _pressed = NO;
+    _dragging = NO;
+    [self highlight:NO];
+    auto* controller = (AuroraSessionToolbarController*)self.target;
+    if (dragged) {
+        [controller snapFloatingOrbToEdge];
+    } else {
+        [controller positionFullscreenControls];
+        [controller showControls:self];
+    }
+}
+
+- (void)cancelOperation:(id)sender
+{
+    [self.window.parentWindow makeKeyWindow];
+}
+
+- (void)resetCursorRects
+{
+    [self addCursorRect:self.bounds cursor:NSCursor.arrowCursor];
+}
+
+- (CGFloat)keyboardFocusRadius { return FloatingButtonRadius - 2; }
+
+- (void)drawButtonBackground
+{
+    auto* shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                 xRadius:FloatingButtonRadius yRadius:FloatingButtonRadius];
+    [([self buttonFillColor] ?: rgb(0xf7f9fd)) setFill];
+    [shape fill];
+    [rgb(0xc6d1e0) setStroke];
+    [shape stroke];
+}
 @end
 
 static AuroraSessionToolbarController* auroraToolbar(NSWindow* window)
@@ -952,6 +1088,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [notifications addObserver:self selector:@selector(dismissControlCenter:) name:NSWindowWillCloseNotification object:window];
     [notifications addObserver:self selector:@selector(dismissControlCenter:) name:NSWindowWillMoveNotification object:window];
     [notifications addObserver:self selector:@selector(windowResized:) name:NSWindowDidResizeNotification object:window];
+    [notifications addObserver:self selector:@selector(windowResized:) name:NSWindowDidChangeScreenNotification object:window];
     [notifications addObserver:self selector:@selector(positionDisplayTab:) name:NSWindowDidUpdateNotification object:window];
     [notifications addObserver:self selector:@selector(windowWillEnterFullscreen:) name:NSWindowWillEnterFullScreenNotification object:window];
     [notifications addObserver:self selector:@selector(windowDidEnterFullscreen:) name:NSWindowDidEnterFullScreenNotification object:window];
@@ -1345,24 +1482,149 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
 }
 
+- (NSRect)fullscreenVideoBounds
+{
+    NSView* content = _window.contentView;
+    const NSRect video = [_window convertRectToScreen:[content convertRect:content.bounds toView:nil]];
+    NSScreen* screen = _window.screen ?: NSScreen.mainScreen;
+    return screen ? NSIntersectionRect(video, screen.frame) : video;
+}
+
+- (AuroraFloatingControlsButton*)floatingButton
+{
+    return (AuroraFloatingControlsButton*)_floatingPanel.contentView;
+}
+
+- (NSRect)floatingOrbFrameInVideo:(NSRect)video stowed:(BOOL)stowed
+{
+    NSRect frame = _floatingPanel.frame;
+    const auto origin = floatingOrbOrigin(floatingRect(video), _floatingDock, {frame.size.width, frame.size.height},
+                                         FloatingButtonInset, stowed, FloatingButtonPeek);
+    frame.origin = NSMakePoint(origin.x, origin.y);
+    return frame;
+}
+
+- (void)moveFloatingOrbToFrame:(NSRect)frame alpha:(CGFloat)alpha animated:(BOOL)animated
+{
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+        context.duration = animated && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 0.16 : 0;
+        context.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        [[_floatingPanel animator] setFrame:frame display:YES];
+        [[_floatingPanel animator] setAlphaValue:alpha];
+    } completionHandler:nil];
+}
+
+- (void)positionFloatingOrbAnimated:(BOOL)animated
+{
+    const NSRect video = [self fullscreenVideoBounds];
+    if (NSIsEmptyRect(video)) return;
+    const NSRect frame = [self floatingOrbFrameInVideo:video stowed:_floatingStowed];
+    [self moveFloatingOrbToFrame:frame alpha:_floatingStowed ? 0.68 : 1.0 animated:animated];
+}
+
 - (void)positionFullscreenControls
 {
-    const NSRect video = [_window convertRectToScreen:[_window.contentView convertRect:_window.contentView.bounds toView:nil]];
-    [_floatingPanel setFrameOrigin:NSMakePoint(NSMaxX(video) - FloatingButtonSize - FloatingButtonInset,
-                                               NSMaxY(video) - FloatingButtonSize - FloatingButtonInset)];
+    if (![[self floatingButton] dragging]) [self positionFloatingOrbAnimated:NO];
+}
+
+- (void)cancelFloatingStowTimer
+{
+    [_floatingStowTimer invalidate];
+    [_floatingStowTimer release];
+    _floatingStowTimer = nil;
+}
+
+- (BOOL)canStowFloatingOrb
+{
+    return _showFloatingControls && !_floatingStowed && !_controlAnchor && !_controlCenter.visible &&
+           ![[self floatingButton] keepsOrbRevealed];
+}
+
+- (BOOL)pointerOverFloatingOrb
+{
+    return [NSApp isActive] && _floatingPanel.visible && NSPointInRect(NSEvent.mouseLocation,
+        NSIntersectionRect(_floatingPanel.frame, [self fullscreenVideoBounds]));
+}
+
+- (void)floatingStowTimerFired:(NSTimer*)timer
+{
+    if (timer != _floatingStowTimer) return;
+    [self cancelFloatingStowTimer];
+    if (![self canStowFloatingOrb] || [self pointerOverFloatingOrb]) return;
+    const NSRect video = [self fullscreenVideoBounds];
+    const NSRect tab = NSIntersectionRect(video, [self floatingOrbFrameInVideo:video stowed:YES]);
+    if ([NSApp isActive] && _floatingPanel.visible && NSPointInRect(NSEvent.mouseLocation, tab)) {
+        // The revealed orb moves away from the tab. Keep it revealed until the pointer leaves the edge.
+        [self armFloatingStowTimer];
+        return;
+    }
+    _floatingStowed = YES;
+    [self positionFloatingOrbAnimated:YES];
+}
+
+- (void)armFloatingStowTimer
+{
+    [self cancelFloatingStowTimer];
+    if (![self canStowFloatingOrb]) return;
+    // A copied block does not retain a __block object under manual reference counting.
+    __block AuroraSessionToolbarController* controller = self;
+    _floatingStowTimer = [[NSTimer timerWithTimeInterval:2.2 repeats:NO block:^(NSTimer* timer) {
+        [controller floatingStowTimerFired:timer];
+    }] retain];
+    [NSRunLoop.mainRunLoop addTimer:_floatingStowTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)revealFloatingOrbAnimated:(BOOL)animated
+{
+    [self cancelFloatingStowTimer];
+    if (!_showFloatingControls) return;
+    if (_floatingStowed) {
+        _floatingStowed = NO;
+        [self positionFloatingOrbAnimated:animated];
+    } else if (!animated) {
+        // A press during a snap or peek takes over at the panel's current position.
+        [self moveFloatingOrbToFrame:_floatingPanel.frame alpha:1.0 animated:NO];
+    }
+}
+
+- (void)dragFloatingOrbToScreenOrigin:(NSPoint)origin
+{
+    if (!_showFloatingControls) return;
+    const NSRect video = [self fullscreenVideoBounds];
+    if (NSIsEmptyRect(video)) return;
+    const NSSize size = _floatingPanel.frame.size;
+    origin.x = std::clamp(origin.x, NSMinX(video), std::max(NSMinX(video), NSMaxX(video) - size.width));
+    origin.y = std::clamp(origin.y, NSMinY(video), std::max(NSMinY(video), NSMaxY(video) - size.height));
+    [_floatingPanel setFrameOrigin:origin];
+}
+
+- (void)snapFloatingOrbToEdge
+{
+    if (!_showFloatingControls) return;
+    const NSRect video = [self fullscreenVideoBounds];
+    if (NSIsEmptyRect(video)) return;
+    const NSRect orb = _floatingPanel.frame;
+    _floatingDock = snapFloatingOrb(floatingRect(video), {orb.origin.x, orb.origin.y},
+                                   {orb.size.width, orb.size.height}, FloatingButtonInset);
+    [self positionFloatingOrbAnimated:YES];
+    [self armFloatingStowTimer];
 }
 
 - (void)showFullscreenControls:(BOOL)visible
 {
-    if (_showFloatingControls != visible) [self closeControlCenter];
+    const BOOL changed = _showFloatingControls != visible;
     _showFloatingControls = visible;
+    if (changed) [self closeControlCenter];
     if (!visible) {
+        [self cancelFloatingStowTimer];
+        _floatingStowed = NO;
+        [[self floatingButton] resetInteraction];
         if (_floatingPanel.parentWindow == _window) [_window removeChildWindow:_floatingPanel];
         [_floatingPanel orderOut:nil];
         return;
     }
     if (!_floatingPanel) {
-        _floatingPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, FloatingButtonSize, FloatingButtonSize)
+        _floatingPanel = [[AuroraFloatingPanel alloc] initWithContentRect:NSMakeRect(0, 0, FloatingButtonSize, FloatingButtonSize)
             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
               backing:NSBackingStoreBuffered defer:NO];
         _floatingPanel.opaque = NO;
@@ -1371,6 +1633,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                                               NSWindowCollectionBehaviorIgnoresCycle;
         _floatingPanel.hasShadow = YES;
         _floatingPanel.hidesOnDeactivate = YES;
+        _floatingPanel.becomesKeyOnlyIfNeeded = YES;
         _floatingPanel.releasedWhenClosed = NO;
         auto* button = [[AuroraFloatingControlsButton alloc] initWithLabel:@"控制中心"
             symbol:ControlCenterSymbol target:self action:@selector(showControls:) warning:NO];
@@ -1381,6 +1644,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
     [self positionFullscreenControls];
     if (_floatingPanel.parentWindow != _window) [_window addChildWindow:_floatingPanel ordered:NSWindowAbove];
+    if (changed) [self armFloatingStowTimer];
 }
 
 - (void)windowResized:(NSNotification*)notification
@@ -1388,6 +1652,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if ([self fullscreenTransitioning]) return;
     if (_floatingPanel.parentWindow == _window) [self positionFullscreenControls];
     if (_appearanceEditor) [self positionControlCenter];
+    else if (_controlCenter.visible && _controlAnchor == _floatingPanel.contentView && [self updateQtControlCenterLimits])
+        [self positionControlCenter];
     else if (_controlCenter.visible) [self closeControlCenter];
     if (!_nativeFullscreen && !(_window.styleMask & NSWindowStyleMaskFullScreen))
         [self resizeItems];
@@ -1404,7 +1670,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)setVideoWidth:(int)width height:(int)height fullscreen:(BOOL)fullscreen
 {
-    if (!_lastFullscreenForPreference) _lastFullscreenForPreference = bool(_nativeFullscreen);
     _encodedWidth = width;
     _encodedHeight = height;
     Q_UNUSED(fullscreen);
@@ -1475,9 +1740,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!sdl) return;
     _nativeFullscreen = (_window.styleMask & NSWindowStyleMaskFullScreen) ||
                         (SDL_GetWindowFlags(sdl) & SDL_WINDOW_FULLSCREEN);
-    if (_lastFullscreenForPreference && *_lastFullscreenForPreference != bool(_nativeFullscreen))
-        [self saveControlValue:_nativeFullscreen ? @"fullscreen" : @"windowed" forKey:@"display-mode"];
-    _lastFullscreenForPreference = bool(_nativeFullscreen);
     [self clearVideoAspectConstraint];
     if (_nativeFullscreen) {
         _qtTitleSpacer.hidden = YES;
@@ -1592,6 +1854,18 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_controlCenter.visible) [self positionControlCenter];
 }
 
+- (BOOL)updateQtControlCenterLimits
+{
+    const NSRect bounds = [self controlCenterBounds];
+    const CGFloat widthLimit = std::min(CGFloat(344), std::max(CGFloat(220), NSWidth(_window.contentView.bounds) - 16));
+    const CGFloat available = NSHeight(bounds) - 8;
+    if (NSWidth(bounds) <= 16 || available <= 0) return NO;
+    auto* menu = _qtControls->rootObject();
+    menu->setProperty("widthLimit", qRound(std::min(widthLimit, NSWidth(bounds) - 16)));
+    menu->setProperty("heightLimit", qRound(std::min(CGFloat(520), available)));
+    return YES;
+}
+
 - (BOOL)renderQtControlCenter
 {
     if ([self fullscreenTransitioning] || QGuiApplication::platformName() != QStringLiteral("cocoa")) return NO;
@@ -1624,14 +1898,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
 
     auto* root = _controlCenter.contentView;
-    const NSRect bounds = [self controlCenterBounds];
-    const CGFloat widthLimit = std::min(CGFloat(344), std::max(CGFloat(220), NSWidth(_window.contentView.bounds) - 16));
-    const CGFloat available = NSHeight(bounds) - 8;
-    if (NSWidth(bounds) <= 16 || available <= 0) return NO;
+    if (![self updateQtControlCenterLimits]) return NO;
     auto* menu = _qtControls->rootObject();
     menu->setProperty("fullScreen", _showFloatingControls == YES);
-    menu->setProperty("widthLimit", qRound(std::min(widthLimit, NSWidth(bounds) - 16)));
-    menu->setProperty("heightLimit", qRound(std::min(CGFloat(520), available)));
     [self publishControlCenterState];
     _qtControls->showPage(_controlPage);
     QMetaObject::invokeMethod(menu, "layoutNativeHome");
@@ -1693,15 +1962,31 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (NSRect)controlCenterBounds
 {
+    if (_showFloatingControls && _controlAnchor && _controlAnchor == _floatingPanel.contentView) {
+        const NSRect video = [self fullscreenVideoBounds];
+        const NSRect orb = [self floatingOrbFrameInVideo:video stowed:NO];
+        NSRect bounds = video;
+        switch (_floatingDock.edge) {
+        case AuroraFloatingEdge::Left:
+            bounds.origin.x = NSMaxX(orb) + FloatingControlGap;
+            bounds.size.width = std::max(CGFloat(0), NSMaxX(video) - NSMinX(bounds));
+            break;
+        case AuroraFloatingEdge::Right:
+            bounds.size.width = std::max(CGFloat(0), NSMinX(orb) - FloatingControlGap - NSMinX(bounds));
+            break;
+        case AuroraFloatingEdge::Top:
+            bounds.size.height = std::max(CGFloat(0), NSMinY(orb) - FloatingControlGap - NSMinY(bounds));
+            break;
+        case AuroraFloatingEdge::Bottom:
+            bounds.origin.y = NSMaxY(orb) + FloatingControlGap;
+            bounds.size.height = std::max(CGFloat(0), NSMaxY(video) - NSMinY(bounds));
+            break;
+        }
+        return bounds;
+    }
     const NSRect content = [_window convertRectToScreen:_window.contentLayoutRect];
     NSScreen* screen = _window.screen ?: NSScreen.mainScreen;
-    NSRect bounds = NSIntersectionRect(content, _nativeFullscreen ? screen.frame : screen.visibleFrame);
-    if (_showFloatingControls && _controlAnchor.window) {
-        const NSRect button = [_controlAnchor.window convertRectToScreen:
-            [_controlAnchor convertRect:[self controlAnchorBounds] toView:nil]];
-        bounds.size.height = std::max(CGFloat(0), std::min(NSMaxY(bounds), NSMinY(button) - 4) - NSMinY(bounds));
-    }
-    return bounds;
+    return NSIntersectionRect(content, _nativeFullscreen ? screen.frame : screen.visibleFrame);
 }
 
 - (void)positionControlCenter
@@ -1719,8 +2004,16 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         return;
     }
     if (!_controlAnchor.window) return;
-    const NSRect bounds = [self controlCenterBounds];
     const NSSize size = _controlCenter.frame.size;
+    if (_controlAnchor == _floatingPanel.contentView) {
+        const NSRect video = [self fullscreenVideoBounds];
+        const NSRect orb = [self floatingOrbFrameInVideo:video stowed:NO];
+        const auto origin = floatingControlCenterOrigin(floatingRect(video), floatingRect(orb), _floatingDock,
+                                                        {size.width, size.height}, FloatingControlGap);
+        [_controlCenter setFrameOrigin:NSMakePoint(origin.x, origin.y)];
+        return;
+    }
+    const NSRect bounds = [self controlCenterBounds];
     const CGFloat x = NSMaxX(bounds) - size.width - 8;
     const CGFloat y = NSMaxY(bounds) - size.height;
     [_controlCenter setFrameOrigin:NSMakePoint(x, y)];
@@ -1745,11 +2038,21 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         [(AuroraToolbarButton*)_controlAnchor markMenuOpen:NO];
     }
     _controlAnchor = nil;
+    if (_showFloatingControls && ![self pointerOverFloatingOrb]) [self armFloatingStowTimer];
 }
 
 - (void)dismissControlCenter:(NSNotification*)notification
 {
-    if ([notification.name isEqualToString:NSWindowWillCloseNotification]) [self cancelControlSettings];
+    if ([notification.name isEqualToString:NSWindowWillCloseNotification]) {
+        [self cancelControlSettings];
+        [self showFullscreenControls:NO];
+    }
+    if ([notification.name isEqualToString:NSApplicationDidResignActiveNotification] && _showFloatingControls) {
+        auto* button = [self floatingButton];
+        const BOOL wasDragging = [button dragging];
+        [button resetInteraction];
+        if (wasDragging) [self snapFloatingOrbToEdge];
+    }
     [self closeControlCenter];
 }
 
@@ -1759,6 +2062,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self closeControlCenter];
     [_window makeKeyWindow];
     if ([anchor.window makeFirstResponder:anchor]) {
+        if (anchor.window == _floatingPanel) [_floatingPanel makeKeyWindow];
         if (_qtTitle && anchor == _qtTitleHost.quickView)
             _qtTitle->focusControls();
         else
@@ -1780,6 +2084,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
     [self closeConnectionDetails];
     _controlAnchor = source;
+    if (source == _floatingPanel.contentView) [self revealFloatingOrbAnimated:YES];
+    [self refreshDisplayList];
     _controlPage = 0;
     if (!_controlCenter) {
         _controlCenter = [[AuroraControlPanel alloc] initWithContentRect:NSMakeRect(0, 0, 344, 193)
@@ -2409,17 +2715,39 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)showDisplaysFrom:(const QRectF&)rect
 {
-    const auto displayState = [self displayState];
-    if (!_qtTitle || !_qtTitleHost.quickView || !displayState.contains(QStringLiteral("displays"))) return;
+    if (!_transport || !_qtTitle || !_qtTitleHost.quickView || _displayMenu) return;
     [self closeControlCenter];
     [self closeConnectionDetails];
     sendAction(streamWindowId, AuroraToolbarAction::ReleaseMouse);
+    [self refreshDisplayList];
 
     NSMenu* menu = [[[NSMenu alloc] initWithTitle:@"显示器"] autorelease];
     menu.autoenablesItems = NO;
+    _displayMenu = menu;
+    [self updateDisplayMenu];
+    NSView* view = _qtTitleHost.quickView;
+    const auto anchor = cocoaAnchor(view, rect);
+    const auto edge = view.isFlipped ? NSMaxY(anchor) : NSMinY(anchor);
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(anchor), edge) inView:view];
+    _displayMenu = nil;
+}
+
+- (void)updateDisplayMenu
+{
+    NSMenu* menu = _displayMenu;
+    if (!menu) return;
+    const auto displayState = [self displayState];
+    const auto displays = displayState.value(QStringLiteral("displays")).toList();
     const bool busy = displayState.value(QStringLiteral("busy")).toBool();
     const bool canSelect = displayState.value(QStringLiteral("canSelect")).toBool();
-    for (const auto& value : displayState.value(QStringLiteral("displays")).toList()) {
+    [menu removeAllItems];
+    if (displays.isEmpty()) {
+        NSString* status = busy ? @"正在刷新显示器列表…" : @"暂无可用显示器";
+        NSMenuItem* note = [menu addItemWithTitle:status action:nullptr keyEquivalent:@""];
+        note.enabled = NO;
+        if (!displayState.value(QStringLiteral("canCreate")).toBool()) return;
+    }
+    for (const auto& value : displays) {
         const auto item = value.toMap();
         const auto id = item.value(QStringLiteral("id")).toString();
         NSMenuItem* entry = [menu addItemWithTitle:item.value(QStringLiteral("name")).toString().toNSString()
@@ -2440,7 +2768,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             remove.indentationLevel = 1;
         }
     }
-    if (!busy && !canSelect) {
+    if (!displays.isEmpty() && !busy && !canSelect) {
         NSMenuItem* note = [menu addItemWithTitle:@"当前会话暂不支持切换显示器" action:nullptr keyEquivalent:@""];
         note.enabled = NO;
     }
@@ -2448,10 +2776,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     NSMenuItem* create = [menu addItemWithTitle:@"新增虚拟显示器" action:@selector(createDisplayFromMenu:) keyEquivalent:@""];
     create.target = self;
     create.enabled = !busy && displayState.value(QStringLiteral("canCreate")).toBool();
-    NSView* view = _qtTitleHost.quickView;
-    const auto anchor = cocoaAnchor(view, rect);
-    const auto edge = view.isFlipped ? NSMaxY(anchor) : NSMinY(anchor);
-    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(anchor), edge) inView:view];
 }
 
 - (void)selectDisplayFromMenu:(NSMenuItem*)sender
@@ -2488,7 +2812,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         [self updatePrivacyAppearance];
     });
     QObject::connect(&core.privacy(), &PrivacySessionController::preferenceChangeRequested, &core, save);
-    QObject::connect(&core.display(), &DisplaySessionController::changed, &core, sync);
+    QObject::connect(&core.display(), &DisplaySessionController::changed, &core, [self] {
+        [self syncControlState];
+        [self updateDisplayMenu];
+    });
     QObject::connect(&core.display(), &DisplaySessionController::stopRequested, &core, [self, windowId = streamWindowId] {
         if (_disconnectRequested || !_transport->context().activePlayback) return;
         [self cancelControlSettings];
@@ -2535,6 +2862,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     auto state = _transport->core.display().state();
     if (!_transport->canSwitchDisplays()) state.insert(QStringLiteral("canSelect"), false);
     return state;
+}
+
+- (void)refreshDisplayList
+{
+    if (!_transport) return;
+    auto& display = _transport->core.display();
+    if (!display.state().value(QStringLiteral("busy")).toBool())
+        display.requestDisplay(QStringLiteral("list"));
 }
 
 - (void)syncControlState
@@ -2587,6 +2922,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)dealloc
 {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    _showFloatingControls = NO;
+    [self cancelFloatingStowTimer];
     [self restoreFullscreenButton];
     [self closeControlCenter];
     _transport.reset();
@@ -2600,6 +2937,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _connectionDetails.delegate = nil;
     [self closeConnectionDetails];
     [_connectionDetails release];
+    [self floatingButton].target = nil;
     [_floatingPanel release];
     [_display removeFromSuperviewWithoutNeedingDisplay];
     [_display release];
@@ -2666,6 +3004,7 @@ void clearAuroraSessionToolbar(SDL_Window* window)
     NSWindow* native = nativeWindow(window);
     if (!native) return;
     auto* controller = auroraToolbar(native);
+    [controller showFullscreenControls:NO];
     [controller cancelControlSettings];
     [controller closeConnectionDetails];
     [controller destroyQtTitleBarRemovingSpacer:YES];
