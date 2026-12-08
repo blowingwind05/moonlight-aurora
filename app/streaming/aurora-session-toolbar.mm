@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace {
     constexpr CGFloat GroupHeight = 44;
@@ -786,8 +787,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     AuroraMacTitleBarView* _qtTitle;
     AuroraQtTitleHost* _qtTitleHost;
     NSTitlebarAccessoryViewController* _qtTitleSpacer;
-    QString _formatSettingKey;
-    QString _formatSettingValue;
+    QVariantMap _pendingPreferences; // One playback adjustment can be in flight at a time.
     QElapsedTimer _qtTitleProbe;
     BOOL _qtTitleFailed;
     BOOL _qtTitleHasFrame;
@@ -797,13 +797,14 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     bool _hasPreferences;
     QVariantMap _companionState;
     QString _reconfigurationMessage;
+    QString _reconfigurationErrorKey;
+    bool _disconnectRequested;
     bool _formatRecoveryRequested;
     NSInteger _controlPage;
     BOOL _showFloatingControls;
     BOOL _nativeFullscreen;
     BOOL _nativeFullscreenTransition;
     BOOL _sdlFullscreenRequest;
-    NSSize _videoAspect;
     int _encodedWidth;
     int _encodedHeight;
 }
@@ -814,7 +815,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
                             code:(AuroraToolbarAction)code warning:(BOOL)warning;
 - (void)resizeItems;
 - (void)positionDisplayTab:(NSNotification*)notification;
-- (void)showConnectionDetails:(id)sender;
+- (void)showConnectionDetails:(NSView*)anchor;
 - (void)closeConnectionDetails;
 - (void)refreshConnectionDetails:(NSTimer*)timer;
 - (void)showIfWindowed;
@@ -841,6 +842,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)confirmInputSetting:(AuroraToolbarAction)action enabled:(BOOL)enabled;
 - (void)closeControlCenter;
 - (void)positionControlCenter;
+- (NSRect)controlCenterBounds;
 - (void)openPrivacyAppearance:(id)sender;
 - (void)endPrivacyAppearance;
 - (void)pickPrivacyAppearance:(int)request;
@@ -873,7 +875,9 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)requestControlSetting:(const QString&)key value:(const QString&)value;
 - (void)requestControlBitrate:(int)kbps;
 - (void)saveControlValue:(NSString*)value forKey:(NSString*)key;
-- (void)setControlReconfigurationMessage:(const QString&)message;
+- (BOOL)beginControlSetting:(const QString&)key value:(const QString&)value;
+- (void)finishControlSetting:(const QString&)error;
+- (void)cancelControlSettings;
 - (void)dispatchControlAction:(AuroraToolbarAction)action;
 @end
 
@@ -1389,12 +1393,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         [self resizeItems];
 }
 
-- (void)updateVideoAspectConstraint:(BOOL)windowed
+- (void)clearVideoAspectConstraint
 {
-    if (windowed && _videoAspect.width > 0 && _videoAspect.height > 0) {
-        if (!NSEqualSizes(_window.contentAspectRatio, _videoAspect))
-            _window.contentAspectRatio = _videoAspect;
-    } else if (!NSEqualSizes(_window.contentAspectRatio, NSZeroSize)) {
+    if (!NSEqualSizes(_window.contentAspectRatio, NSZeroSize)) {
         // Assigning a zero aspect ratio after a real ratio can produce a NaN
         // window height when AppKit restores the frame on fullscreen exit.
         _window.contentResizeIncrements = NSMakeSize(1, 1);
@@ -1406,9 +1407,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!_lastFullscreenForPreference) _lastFullscreenForPreference = bool(_nativeFullscreen);
     _encodedWidth = width;
     _encodedHeight = height;
-    _videoAspect = width > 0 && height > 0 ? NSMakeSize(static_cast<CGFloat>(width) / height, 1) : NSZeroSize;
-    // Constrain the video content, leaving titlebar sizing and drag behavior to AppKit.
-    if (![self fullscreenTransitioning]) [self updateVideoAspectConstraint:!fullscreen && !_nativeFullscreen];
+    Q_UNUSED(fullscreen);
+    if (![self fullscreenTransitioning]) [self clearVideoAspectConstraint];
 }
 
 - (BOOL)fullscreenTransitioning
@@ -1430,7 +1430,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     _sdlFullscreenRequest = YES;
     [self detachFullscreenChrome];
-    [self updateVideoAspectConstraint:NO];
+    [self clearVideoAspectConstraint];
 }
 
 - (void)finishFullscreenRequest:(BOOL)accepted
@@ -1445,7 +1445,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     _nativeFullscreenTransition = YES;
     [self detachFullscreenChrome];
-    [self updateVideoAspectConstraint:NO];
+    [self clearVideoAspectConstraint];
 }
 
 - (void)windowDidEnterFullscreen:(NSNotification*)notification
@@ -1478,7 +1478,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_lastFullscreenForPreference && *_lastFullscreenForPreference != bool(_nativeFullscreen))
         [self saveControlValue:_nativeFullscreen ? @"fullscreen" : @"windowed" forKey:@"display-mode"];
     _lastFullscreenForPreference = bool(_nativeFullscreen);
-    [self updateVideoAspectConstraint:!_nativeFullscreen];
+    [self clearVideoAspectConstraint];
     if (_nativeFullscreen) {
         _qtTitleSpacer.hidden = YES;
         if (_window.toolbar.visible) _window.toolbar.visible = NO;
@@ -1544,29 +1544,29 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!_transport || !_qtControls || !_qtControls->rootObject()) return;
     const auto& core = _transport->core;
     const auto& bitrate = core.bitrate();
-    auto settings = _transport->preferences().toVariantMap();
-    bitrate.addSettings(settings);
-    const int liveLimit = settings.value(QStringLiteral("liveBitrateMaximum")).toInt();
+    QVariantMap bitrateSettings;
+    bitrate.addSettings(bitrateSettings);
+    const int liveLimit = bitrateSettings.value(QStringLiteral("liveBitrateMaximum")).toInt();
     const bool canReconfigure = [self canRequestPlaybackReconfiguration];
-    const bool settingsPending = _transport->context().videoSettingsPending;
-    QString feedback = _reconfigurationMessage;
-    if (feedback.isEmpty() && _controlPage == 1) {
-        if (bitrate.busy())
-            feedback = liveLimit ? QStringLiteral("正在应用实时码率…") : QStringLiteral("正在查询实时码率…");
-        else if (liveLimit)
-            feedback = QStringLiteral("实时编码器 %1 kbps").arg(bitrate.liveBitrate()->encoderKbps);
-    }
+    const bool active = !_disconnectRequested && _transport->context().activePlayback;
+    const bool settingsPending = active && (!_pendingPreferences.isEmpty() || _transport->context().videoSettingsPending);
     const QVariantMap state{
         {QStringLiteral("companion"), _companionState},
-        {QStringLiteral("preferences"), settings},
-        {QStringLiteral("settingsWritable"), _hasPreferences && !settingsPending},
-        {QStringLiteral("inputWritable"), _hasPreferences && !(privacy && privacy->safetyEnding)},
-        {QStringLiteral("bitrateWritable"), !bitrate.busy() && !settingsPending &&
+        {QStringLiteral("preferences"), _transport->preferences().toVariantMap()},
+        {QStringLiteral("pendingPreferences"), active ? _pendingPreferences : QVariantMap{}},
+        {QStringLiteral("videoSettingsPending"), settingsPending},
+        {QStringLiteral("bitratePending"), active && _pendingPreferences.contains(QStringLiteral("bitrate"))},
+        {QStringLiteral("settingsWritable"), active && _hasPreferences && !settingsPending},
+        {QStringLiteral("inputWritable"), active && _hasPreferences},
+        {QStringLiteral("canReleaseMouse"), active},
+        {QStringLiteral("bitrateWritable"), active && !bitrate.busy() && !settingsPending &&
             (liveLimit > 0 || (canReconfigure && _hasPreferences && bitrate.statusChecked()))},
-        {QStringLiteral("bitrateMaximum"), canReconfigure || !liveLimit ? AuroraBitrate::MaxKbps : liveLimit},
+        {QStringLiteral("bitrateMaximum"), AuroraBitrate::MaxKbps},
         {QStringLiteral("canReconfigure"), canReconfigure},
         {QStringLiteral("liveVideoBitrateLimit"), liveLimit},
-        {QStringLiteral("videoSettingsMessage"), feedback},
+        {QStringLiteral("videoSettingsMessage"), _reconfigurationMessage},
+        {QStringLiteral("videoSettingsErrorKey"), _reconfigurationErrorKey},
+        {QStringLiteral("bitrateError"), _reconfigurationErrorKey == QLatin1String("bitrate") ? _reconfigurationMessage : QString()},
         {QStringLiteral("sessionSafety"), core.safety().state()},
         {QStringLiteral("audioGain"), core.safety().audioGain()},
         {QStringLiteral("privacyScreen"), core.privacy().state()},
@@ -1608,7 +1608,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _qtControls->onResize = [self] { [self resizeQtControlCenter]; };
         _qtControls->onToggleFullscreen = [self] { [self dispatchControlAction:AuroraToolbarAction::ToggleFullscreen]; };
         _qtControls->onDisconnect = [self] { [self dispatchControlAction:AuroraToolbarAction::Disconnect]; };
-        _qtControls->onShowConnectionDetails = [self] { [self showFullscreenDetails:_controlAnchor]; };
+        _qtControls->onShowConnectionDetails = [self] { [self showConnectionDetails:_controlAnchor]; };
         _qtControls->onSetting = [self](const QString& key, const QString& value) { [self requestControlSetting:key value:value]; };
         _qtControls->onBitrate = [self](int value) { [self requestControlBitrate:value]; };
         _qtControls->onAudioGain = [self](int value) { _transport->core.safety().requestAudioGain(value); };
@@ -1624,11 +1624,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }
 
     auto* root = _controlCenter.contentView;
-    CGFloat available = NSHeight(_window.contentView.bounds) - 32;
-    if (_window.screen) available = std::min(available, NSHeight(_window.screen.visibleFrame) - 100);
+    const NSRect bounds = [self controlCenterBounds];
+    const CGFloat widthLimit = std::min(CGFloat(344), std::max(CGFloat(220), NSWidth(_window.contentView.bounds) - 16));
+    const CGFloat available = NSHeight(bounds) - 8;
+    if (NSWidth(bounds) <= 16 || available <= 0) return NO;
     auto* menu = _qtControls->rootObject();
     menu->setProperty("fullScreen", _showFloatingControls == YES);
-    menu->setProperty("heightLimit", qRound(std::max(CGFloat(124), available)));
+    menu->setProperty("widthLimit", qRound(std::min(widthLimit, NSWidth(bounds) - 16)));
+    menu->setProperty("heightLimit", qRound(std::min(CGFloat(520), available)));
     [self publishControlCenterState];
     _qtControls->showPage(_controlPage);
     QMetaObject::invokeMethod(menu, "layoutNativeHome");
@@ -1673,16 +1676,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)dispatchControlAction:(AuroraToolbarAction)action
 {
     [self closeControlCenter];
-    if (action == AuroraToolbarAction::Disconnect && _transport)
+    if (action == AuroraToolbarAction::Disconnect && _transport) {
+        [self cancelControlSettings];
         _transport->finishSession();
-    else
+    } else {
         sendAction(streamWindowId, action);
-}
-
-- (void)showFullscreenDetails:(id)sender
-{
-    [self closeControlCenter];
-    [self showConnectionDetails:sender];
+    }
 }
 
 - (NSRect)controlAnchorBounds
@@ -1690,6 +1689,19 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (_qtTitle && _controlAnchor == _qtTitleHost.quickView)
         return cocoaAnchor(_controlAnchor, _qtTitle->controlsRect());
     return _controlAnchor.bounds;
+}
+
+- (NSRect)controlCenterBounds
+{
+    const NSRect content = [_window convertRectToScreen:_window.contentLayoutRect];
+    NSScreen* screen = _window.screen ?: NSScreen.mainScreen;
+    NSRect bounds = NSIntersectionRect(content, _nativeFullscreen ? screen.frame : screen.visibleFrame);
+    if (_showFloatingControls && _controlAnchor.window) {
+        const NSRect button = [_controlAnchor.window convertRectToScreen:
+            [_controlAnchor convertRect:[self controlAnchorBounds] toView:nil]];
+        bounds.size.height = std::max(CGFloat(0), std::min(NSMaxY(bounds), NSMinY(button) - 4) - NSMinY(bounds));
+    }
+    return bounds;
 }
 
 - (void)positionControlCenter
@@ -1707,15 +1719,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         return;
     }
     if (!_controlAnchor.window) return;
-    const NSRect windowFrame = _window.frame;
-    const NSRect button = [_controlAnchor.window convertRectToScreen:[_controlAnchor convertRect:[self controlAnchorBounds] toView:nil]];
-    const NSRect screen = (_window.screen ?: NSScreen.mainScreen).visibleFrame;
+    const NSRect bounds = [self controlCenterBounds];
     const NSSize size = _controlCenter.frame.size;
-    const CGFloat right = NSWidth(windowFrame) < 530 ? NSMaxX(windowFrame) - 8 : NSMaxX(button);
-    const CGFloat top = _showFloatingControls ? NSMinY(button) - 4 :
-        NSMaxY([_window convertRectToScreen:_window.contentLayoutRect]);
-    const CGFloat x = std::clamp(right - size.width, NSMinX(screen) + 6, NSMaxX(screen) - size.width - 6);
-    const CGFloat y = std::clamp(top - size.height, NSMinY(screen) + 6, NSMaxY(screen) - size.height - 6);
+    const CGFloat x = NSMaxX(bounds) - size.width - 8;
+    const CGFloat y = NSMaxY(bounds) - size.height;
     [_controlCenter setFrameOrigin:NSMakePoint(x, y)];
 }
 
@@ -1742,6 +1749,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)dismissControlCenter:(NSNotification*)notification
 {
+    if ([notification.name isEqualToString:NSWindowWillCloseNotification]) [self cancelControlSettings];
     [self closeControlCenter];
 }
 
@@ -1774,7 +1782,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     _controlAnchor = source;
     _controlPage = 0;
     if (!_controlCenter) {
-        _controlCenter = [[AuroraControlPanel alloc] initWithContentRect:NSMakeRect(0, 0, 288, 193)
+        _controlCenter = [[AuroraControlPanel alloc] initWithContentRect:NSMakeRect(0, 0, 344, 193)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         _controlCenter.opaque = NO;
         _controlCenter.backgroundColor = NSColor.clearColor;
@@ -2045,22 +2053,25 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)saveControlValue:(NSString*)value forKey:(NSString*)key
 {
-    if (!key || !value || !_hasPreferences || !_transport) return;
+    if (!key || !value || !_transport || _disconnectRequested || !_transport->context().activePlayback) return;
     const auto name = QString::fromNSString(key);
     const auto setting = QString::fromNSString(value);
-    if (_transport->preferences().value(name).toString() == setting) return;
-    _transport->savePreference(name, setting);
-    std::fprintf(stdout, "aurora-stream-setting/1\t%s\t%s\n", key.UTF8String, value.UTF8String);
-    std::fflush(stdout);
+    if (_transport->preferences().value(name).toString() != setting) {
+        _transport->savePreference(name, setting);
+        if (_hasPreferences) {
+            std::fprintf(stdout, "aurora-stream-setting/1\t%s\t%s\n", key.UTF8String, value.UTF8String);
+            std::fflush(stdout);
+        }
+    }
     [self publishControlCenterState];
 }
 
 - (void)requestControlSetting:(const QString&)key value:(const QString&)value
 {
-    if (!_hasPreferences || !_transport || !privacy || !privacy->live || privacy->safetyEnding) return;
+    if (!_hasPreferences || !_transport || _disconnectRequested || !_transport->context().activePlayback) return;
     if (key == QLatin1String("auto-unlock") || key == QLatin1String("clipboard-sync")) {
         if (value == QLatin1String("on") || value == QLatin1String("off")) {
-            std::fprintf(stdout, "aurora-stream-setting/1\\t%s\\t%s\\n", qPrintable(key), qPrintable(value));
+            std::fprintf(stdout, "aurora-stream-setting/1\t%s\t%s\n", qPrintable(key), qPrintable(value));
             std::fflush(stdout);
         }
     } else if (key == QLatin1String("mouse-buttons-swap") || key == QLatin1String("reverse-scroll-direction")) {
@@ -2075,22 +2086,54 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (BOOL)canRequestPlaybackReconfiguration
 {
-    return privacy && privacy->live && privacy->target.isValid() && !privacy->safetyEnding &&
+    return !_disconnectRequested && privacy && privacy->live && privacy->target.isValid() && !privacy->safetyEnding &&
            qEnvironmentVariableIntValue(Aurora::StreamSession::SwitchChannel) == 1;
 }
 
-- (void)setControlReconfigurationMessage:(const QString&)message
+- (BOOL)beginControlSetting:(const QString&)key value:(const QString&)value
 {
-    _reconfigurationMessage = message;
+    if (!_transport || _disconnectRequested || !_transport->context().activePlayback ||
+        !_pendingPreferences.isEmpty() || _transport->context().videoSettingsPending) return NO;
+    _reconfigurationMessage.clear();
+    _reconfigurationErrorKey.clear();
+    _pendingPreferences.insert(key, value);
+    [self publishControlCenterState];
+    return YES;
+}
+
+- (void)finishControlSetting:(const QString&)error
+{
+    if (_pendingPreferences.isEmpty() || _disconnectRequested || !_transport->context().activePlayback) return;
+    const auto key = _pendingPreferences.firstKey();
+    const auto value = _pendingPreferences.take(key).toString();
+    _reconfigurationMessage = error;
+    if (error.isEmpty()) {
+        [self saveControlValue:value.toNSString() forKey:key.toNSString()];
+    } else {
+        _reconfigurationErrorKey = key;
+        [self publishControlCenterState];
+    }
+}
+
+- (void)cancelControlSettings
+{
+    if (_disconnectRequested) return;
+    _disconnectRequested = true;
+    _pendingPreferences.clear();
+    _reconfigurationMessage.clear();
+    _reconfigurationErrorKey.clear();
+    _formatRecoveryRequested = false;
+    if (_transport) {
+        _transport->core.bitrate().reset();
+        _transport->videoFormatPending = false;
+        _transport->reconnecting = false;
+    }
     [self publishControlCenterState];
 }
 
 - (void)requestPlaybackReconfiguration:(const QString&)value forKey:(const QString&)key
 {
-    if (_transport->context().videoSettingsPending) {
-        [self setControlReconfigurationMessage:QStringLiteral("正在应用设置…")];
-        return;
-    }
+    if (![self beginControlSetting:key value:value]) return;
     if (![self tryVideoFormat:value forKey:key])
         [self requestPlaybackReconnect:value forKey:key];
 }
@@ -2108,19 +2151,15 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!plan) return NO;
     if (![self canReplacePlayback]) return YES;
     if (display.state().value(QStringLiteral("busy")).toBool()) {
-        [self setControlReconfigurationMessage:QStringLiteral("请等待当前会话操作完成")];
+        [self finishControlSetting:QStringLiteral("请等待当前会话操作完成")];
         return YES;
     }
     if (plan->alreadyCurrent) {
-        [self saveControlValue:value.toNSString() forKey:key.toNSString()];
-        [self setControlReconfigurationMessage:QStringLiteral("当前画面已使用所选设置。")];
+        [self finishControlSetting:QString()];
         return YES;
     }
     if (!display.beginDisplaySwitch(plan->displayId, plan->format)) return NO;
-    _formatSettingKey = key;
-    _formatSettingValue = value;
     _transport->videoFormatPending = true;
-    _reconfigurationMessage = QStringLiteral("正在应用，等待新画面…");
     [self syncControlState];
     return YES;
 }
@@ -2131,7 +2170,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const auto& core = _transport->core;
     if (!core.allowsPlaybackReplacement() || core.bitrate().busy() || [self captureGainPending]) {
         const auto state = core.privacy().reportedState();
-        [self setControlReconfigurationMessage:state == PrivacyState::Off || state == PrivacyState::Unsupported
+        [self finishControlSetting:state == PrivacyState::Off || state == PrivacyState::Unsupported
             ? QStringLiteral("请等待当前会话操作完成") : QStringLiteral("请关闭隐私保护并确认状态")];
         return NO;
     }
@@ -2141,7 +2180,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (BOOL)requestPlaybackReconnect:(const QString&)value forKey:(const QString&)key
 {
     if (value.isEmpty() || ![self canRequestPlaybackReconfiguration]) {
-        [self setControlReconfigurationMessage:QStringLiteral("当前无法安全重连，设置未更改")];
+        [self finishControlSetting:QStringLiteral("当前无法安全重连，设置未更改")];
         return NO;
     }
     if (![self canReplacePlayback]) return NO;
@@ -2150,45 +2189,55 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         const auto size = static_cast<size_t>(line.size());
         _transport->reconnecting = std::fwrite(line.constData(), 1, size, stdout) == size && std::fflush(stdout) == 0;
     }
-    [self setControlReconfigurationMessage:_transport->reconnecting
-        ? QStringLiteral("正在应用设置…") : QStringLiteral("请求发送失败，设置未更改")];
+    // The replacement worker receives the requested preferences when playback is relaunched.
+    // Until then only a denial resolves the request in this worker.
+    if (_transport->reconnecting) [self publishControlCenterState];
+    else [self finishControlSetting:QStringLiteral("请求发送失败，设置未更改")];
     return _transport->reconnecting;
 }
 
 - (BOOL)restoreVideoFormat
 {
-    const auto key = std::exchange(_formatSettingKey, {});
-    _formatSettingValue.clear();
+    if (!_transport->videoFormatPending || _pendingPreferences.isEmpty() ||
+        _disconnectRequested || !_transport->context().activePlayback) return NO;
+    const auto key = _pendingPreferences.firstKey();
     _transport->videoFormatPending = false;
     _formatRecoveryRequested = [self requestPlaybackReconnect:_transport->preferences().value(key).toString() forKey:key];
     if (_formatRecoveryRequested)
-        [self setControlReconfigurationMessage:QStringLiteral("未能确认新画面，正在恢复原设置…")];
+        [self finishControlSetting:QStringLiteral("未能确认新画面。")];
     return _formatRecoveryRequested;
 }
 
 - (void)finishVideoFormat:(BOOL)applied fallback:(BOOL)fallback message:(const QString&)message
 {
-    const auto key = std::exchange(_formatSettingKey, {});
-    const auto value = std::exchange(_formatSettingValue, {});
+    if (!_transport->videoFormatPending || _pendingPreferences.isEmpty() ||
+        _disconnectRequested || !_transport->context().activePlayback) return;
     _transport->videoFormatPending = false;
-    if (key.isEmpty()) return;
-    if (fallback) {
-        [self requestPlaybackReconnect:value forKey:key];
+    if (fallback && [self canRequestPlaybackReconfiguration]) {
+        const auto key = _pendingPreferences.firstKey();
+        [self requestPlaybackReconnect:_pendingPreferences.value(key).toString() forKey:key];
     } else {
-        if (applied) [self saveControlValue:value.toNSString() forKey:key.toNSString()];
-        [self setControlReconfigurationMessage:message];
+        [self finishControlSetting:applied ? QString() :
+            (message.isEmpty() ? QStringLiteral("被控端未确认画面设置。") : message)];
     }
 }
 
 - (void)playbackReconfigurationDenied
 {
-    if (!_transport || !std::exchange(_transport->reconnecting, false)) return;
+    if (!_transport || _disconnectRequested || !_transport->context().activePlayback ||
+        !std::exchange(_transport->reconnecting, false)) return;
     if (std::exchange(_formatRecoveryRequested, false)) {
+        [self cancelControlSettings];
         sendAction(streamWindowId, AuroraToolbarAction::Disconnect);
         return;
     }
-    [self setControlReconfigurationMessage:[self captureGainPending]
-        ? QStringLiteral("请等待当前会话操作完成") : QStringLiteral("当前无法安全重连，设置未更改")];
+    using PrivacyState = Aurora::Stream::Control::PrivacyState;
+    const auto mode = _transport->core.privacy().reportedState();
+    if (mode == PrivacyState::On || mode == PrivacyState::DisplayOff)
+        [self finishControlSetting:QStringLiteral("请关闭隐私保护后重试。")];
+    else
+        [self finishControlSetting:[self captureGainPending]
+            ? QStringLiteral("请等待当前会话操作完成") : QStringLiteral("当前无法安全重连，设置未更改")];
 }
 
 - (void)confirmInputSetting:(AuroraToolbarAction)action enabled:(BOOL)enabled
@@ -2204,27 +2253,26 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)requestControlBitrate:(int)kbps
 {
-    if (!_transport || !_transport->context().controlsAvailable || _transport->context().videoSettingsPending ||
+    if (!_transport || !_transport->context().controlsAvailable ||
         kbps < AuroraBitrate::MinRequestedKbps || kbps > AuroraBitrate::MaxKbps) return;
     auto& bitrate = _transport->core.bitrate();
     if (bitrate.busy()) return;
     const auto& live = bitrate.liveBitrate();
-    if (bitrate.statusChecked() && (!live || (kbps > live->maxRequestedKbps && [self canRequestPlaybackReconfiguration]))) {
-        [self requestPlaybackReconfiguration:QString::number(kbps) forKey:QStringLiteral("bitrate")];
+    const auto key = QStringLiteral("bitrate");
+    const auto value = QString::number(kbps);
+    const int saved = _transport->preferences().value(key).toString().toInt();
+    if (kbps == (live ? live->requestedKbps : saved) || ![self beginControlSetting:key value:value]) return;
+    if (bitrate.statusChecked() && (!live || kbps > live->maxRequestedKbps)) {
+        [self requestPlaybackReconnect:value forKey:key];
         return;
     }
-    const auto requested = live ? std::min(kbps, live->maxRequestedKbps) : kbps;
     using Change = Aurora::SessionControl::BitrateSessionController::Change;
-    const auto change = bitrate.requestChange(requested, _transport->preferences().value(QStringLiteral("bitrate")).toString().toInt());
-    if (change == Change::Started)
-        _reconfigurationMessage.clear();
-    else if (change == Change::Failed)
-        _reconfigurationMessage = QStringLiteral("暂时无法调整实时码率。");
-    [self syncControlState];
+    if (bitrate.requestChange(kbps, saved) != Change::Started)
+        [self finishControlSetting:QStringLiteral("暂时无法调整实时码率。")];
 }
-- (void)showConnectionDetails:(id)sender
+
+- (void)showConnectionDetails:(NSView*)anchor
 {
-    NSView* anchor = sender == _status ? _status : _floatingPanel.contentView;
     [self showDetailsFrom:anchor bounds:anchor.bounds];
 }
 
@@ -2245,6 +2293,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _connectionDetails.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         auto* content = [[[NSViewController alloc] init] autorelease];
         content.view = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 292, 80)] autorelease];
+        content.view.wantsLayer = YES;
+        content.view.layer.backgroundColor = NSColor.whiteColor.CGColor;
+        [content.view setAccessibilityLabel:@"连接详情"];
         _connectionDetails.contentViewController = content;
     }
 
@@ -2264,40 +2315,79 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     const auto details = AuroraConnectionMonitor::instance().latest();
     std::vector<std::pair<NSString*, NSString*>> rows;
-    if (details.roundTripMs > 0) rows.emplace_back(@"网络延迟", [NSString stringWithFormat:@"%d ms", details.roundTripMs]);
     if (details.width > 0 && details.height > 0) {
         rows.emplace_back(@"画面分辨率", [NSString stringWithFormat:@"%d × %d", details.width, details.height]);
     }
-    if (details.fpsHundredths > 0) rows.emplace_back(@"接收帧率", [NSString stringWithFormat:@"%.1f FPS", details.fpsHundredths / 100.0]);
+    if (details.fpsHundredths > 0) rows.emplace_back(@"接收帧率", [NSString stringWithFormat:@"%.1f fps", details.fpsHundredths / 100.0]);
     if (details.videoKbps > 0) rows.emplace_back(@"接收码率", [NSString stringWithFormat:@"%.1f Mbps", details.videoKbps / 1000.0]);
     if (details.lossHundredths >= 0) rows.emplace_back(@"网络丢帧", [NSString stringWithFormat:@"%.1f%%", details.lossHundredths / 100.0]);
     if (details.codec >= 1 && details.codec <= 3) {
-        NSArray<NSString*>* codecs = @[@"H.264", @"HEVC", @"AV1"];
+        NSArray<NSString*>* codecs = @[@"H.264", @"HEVC (H.265)", @"AV1"];
         rows.emplace_back(@"视频编码", codecs[details.codec - 1]);
     }
     if (details.decodeMicroseconds >= 0) rows.emplace_back(@"平均解码耗时", [NSString stringWithFormat:@"%.1f ms", details.decodeMicroseconds / 1000.0]);
-    if (rows.empty()) rows.emplace_back(@"暂无连接参数", @"");
 
+    constexpr CGFloat width = 292;
+    constexpr CGFloat inset = 12;
+    constexpr CGFloat cardWidth = width - 2 * inset;
+    constexpr CGFloat cardHeight = 68;
+    constexpr CGFloat rowHeight = 24;
+    constexpr CGFloat columnInset = 11;
+    constexpr CGFloat rowInset = inset + columnInset;
     NSView* view = _connectionDetails.contentViewController.view;
     view.subviews = @[];
-    const CGFloat height = 43 + 23 * rows.size();
-    auto* title = [NSTextField labelWithString:@"连接详情"];
-    title.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
-    title.frame = NSMakeRect(13, height - 30, 266, 18);
-    [view addSubview:title];
-    CGFloat y = height - 54;
-    for (const auto& row : rows) {
-        auto* name = [NSTextField labelWithString:row.first];
-        auto* value = [NSTextField labelWithString:row.second];
-        name.frame = NSMakeRect(13, y, 132, 18);
-        name.textColor = NSColor.secondaryLabelColor;
-        value.frame = NSMakeRect(145, y, 134, 18);
-        value.alignment = NSTextAlignmentRight;
-        [view addSubview:name];
-        [view addSubview:value];
-        y -= 23;
+    NSFont* font = [NSFont systemFontOfSize:12];
+    NSFont* numberFont = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    NSColor* muted = rgb(0x526176);
+    NSColor* ink = rgb(0x19283f);
+    auto addLabel = [](NSView* parent, NSString* text, NSRect frame, NSFont* font,
+                       NSColor* color, NSTextAlignment alignment = NSTextAlignmentLeft) {
+        auto* label = [NSTextField labelWithString:text];
+        label.font = font;
+        label.textColor = color;
+        label.alignment = alignment;
+        label.frame = frame;
+        [parent addSubview:label];
+    };
+    if (details.roundTripMs <= 0 && rows.empty()) {
+        _connectionDetails.contentSize = NSMakeSize(width, 2 * inset + rowHeight);
+        addLabel(view, @"暂无连接参数", NSMakeRect(inset, inset + 3, cardWidth, 18), font, muted, NSTextAlignmentCenter);
+        return;
     }
-    _connectionDetails.contentSize = NSMakeSize(292, height);
+
+    const CGFloat rowsHeight = rowHeight * rows.size();
+    const CGFloat cardY = inset + rowsHeight + (rows.empty() ? 0 : 8);
+    _connectionDetails.contentSize = NSMakeSize(width, cardY + cardHeight + inset);
+    auto* card = [[[NSView alloc] initWithFrame:NSMakeRect(inset, cardY, cardWidth, cardHeight)] autorelease];
+    card.wantsLayer = YES;
+    card.layer.backgroundColor = rgb(0xf3f6fb).CGColor;
+    card.layer.cornerRadius = 7;
+    [view addSubview:card];
+
+    NSString* latency = details.roundTripMs > 0 ? [NSString stringWithFormat:@"%d ms", details.roundTripMs] : @"--";
+    addLabel(card, @"网络延迟", NSMakeRect(columnInset, cardHeight - 10 - 18, 160, 18), font, muted);
+    addLabel(card, latency, NSMakeRect(columnInset, 10, 160, 30),
+             [NSFont monospacedDigitSystemFontOfSize:25 weight:NSFontWeightSemibold], ink);
+
+    NSString* quality = details.poor ? @"网络较差" : @"良好";
+    NSColor* qualityColor = rgb(details.poor ? 0xa56814 : 0x244fc5);
+    const CGFloat qualityWidth = textWidth(quality, font);
+    const CGFloat qualityX = cardWidth - columnInset - qualityWidth;
+    addLabel(card, quality, NSMakeRect(qualityX, (cardHeight - 18) / 2, qualityWidth, 18),
+             font, qualityColor, NSTextAlignmentRight);
+    auto* signal = [[[NSImageView alloc] initWithFrame:NSMakeRect(qualityX - 16, (cardHeight - 12) / 2, 12, 12)] autorelease];
+    signal.image = [NSImage imageWithSystemSymbolName:@"cellularbars" accessibilityDescription:nil];
+    signal.contentTintColor = qualityColor;
+    [signal setAccessibilityElement:NO];
+    [card addSubview:signal];
+
+    CGFloat y = inset + rowsHeight;
+    for (const auto& row : rows) {
+        y -= rowHeight;
+        addLabel(view, row.first, NSMakeRect(rowInset, y + 3, width / 2 - rowInset, 18), font, muted);
+        addLabel(view, row.second, NSMakeRect(width / 2, y + 3, width / 2 - rowInset, 18),
+                 numberFont, ink, NSTextAlignmentRight);
+    }
 }
 
 - (void)closeConnectionDetails
@@ -2399,7 +2489,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     });
     QObject::connect(&core.privacy(), &PrivacySessionController::preferenceChangeRequested, &core, save);
     QObject::connect(&core.display(), &DisplaySessionController::changed, &core, sync);
-    QObject::connect(&core.display(), &DisplaySessionController::stopRequested, &core, [windowId = streamWindowId] {
+    QObject::connect(&core.display(), &DisplaySessionController::stopRequested, &core, [self, windowId = streamWindowId] {
+        if (_disconnectRequested || !_transport->context().activePlayback) return;
+        [self cancelControlSettings];
         sendAction(windowId, AuroraToolbarAction::Disconnect);
     });
     QObject::connect(&core.display(), &DisplaySessionController::formatChangeFinished, &core,
@@ -2409,21 +2501,24 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     QObject::connect(&core.safety(), &SafetySessionController::changed, &core, sync);
     QObject::connect(&core.safety(), &SafetySessionController::audioGainChanged, &core, sync);
     QObject::connect(&core.safety(), &SafetySessionController::preferenceChangeRequested, &core, save);
-    QObject::connect(&core.bitrate(), &BitrateSessionController::changed, &core, [self](const QString& message) {
-        if (!message.isEmpty() && !_transport->reconnecting) _reconfigurationMessage = message;
-        [self syncControlState];
+    QObject::connect(&core.bitrate(), &BitrateSessionController::changed, &core, [self] {
+        if (_disconnectRequested || !_transport->context().activePlayback) return;
+        const auto& live = _transport->core.bitrate().liveBitrate();
+        // Retain the last confirmed selection even if a later status read loses live support.
+        if (live) _transport->savePreference(QStringLiteral("bitrate"), QString::number(live->requestedKbps));
+        [self publishControlCenterState];
     });
     QObject::connect(&core.bitrate(), &BitrateSessionController::changeFinished, &core,
         [self](bool applied, const QString& message) {
-            if (applied) {
-                const auto& live = _transport->core.bitrate().liveBitrate();
-                if (live) [self saveControlValue:QString::number(live->requestedKbps).toNSString() forKey:@"bitrate"];
-            }
-            if (!_transport->reconnecting) _reconfigurationMessage = message;
-            [self syncControlState];
+            if (!_transport->reconnecting && _pendingPreferences.contains(QStringLiteral("bitrate")))
+                [self finishControlSetting:applied ? QString() : message];
+            else if (!_disconnectRequested)
+                [self publishControlCenterState]; // The unsupported write may have started a status read.
         });
     QObject::connect(&core.bitrate(), &BitrateSessionController::liveChangeUnsupported, &core, [self](int kbps) {
-        [self requestPlaybackReconnect:QString::number(kbps) forKey:QStringLiteral("bitrate")];
+        if (!_disconnectRequested && _transport->context().activePlayback &&
+            _pendingPreferences.contains(QStringLiteral("bitrate")))
+            [self requestPlaybackReconnect:QString::number(kbps) forKey:QStringLiteral("bitrate")];
     });
 
     // Start the reads before the first menu opens, including in immersive fullscreen.
@@ -2571,6 +2666,8 @@ void clearAuroraSessionToolbar(SDL_Window* window)
     NSWindow* native = nativeWindow(window);
     if (!native) return;
     auto* controller = auroraToolbar(native);
+    [controller cancelControlSettings];
+    [controller closeConnectionDetails];
     [controller destroyQtTitleBarRemovingSpacer:YES];
     native.toolbar.delegate = nil;
     native.toolbar = nil;

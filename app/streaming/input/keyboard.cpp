@@ -3,6 +3,7 @@
 
 #include <Limelight.h>
 #include <SDL.h>
+#include <cstdio>
 
 #define VK_0 0x30
 #define VK_A 0x41
@@ -38,6 +39,12 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         // Force raise all keys to ensure they aren't stuck,
         // since we won't get their key up events.
         raiseAllKeys();
+#if defined(AURORA_STREAM_RUNTIME) && defined(Q_OS_WIN32)
+        if (AuroraEmbeddedSession::current().enabled()) {
+            std::fputs("aurora-stream-reveal-bar/1\n", stdout);
+            std::fflush(stdout);
+        }
+#endif
         break;
 
     case KeyComboToggleFullScreen:
