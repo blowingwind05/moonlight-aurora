@@ -8,6 +8,30 @@
 #include <QtGlobal>
 #include <QDir>
 #include <QGuiApplication>
+#ifdef AURORA_STREAM_RUNTIME
+#include <QImage>
+#ifdef Q_OS_WIN32
+#include <SDL_syswm.h>
+#endif
+
+static int localCursorDpi(SDL_Window* window)
+{
+#ifdef Q_OS_WIN32
+    // Use the effective DPI for Windows UI scaling, not the display's physical DPI.
+    using GetDpiForWindowFn = UINT (WINAPI*)(HWND);
+    static const auto getDpiForWindow = reinterpret_cast<GetDpiForWindowFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    SDL_SysWMinfo info = {};
+    SDL_VERSION(&info.version);
+    if (getDpiForWindow && SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) {
+        if (const auto dpi = getDpiForWindow(info.info.win.window)) return static_cast<int>(dpi);
+    }
+#else
+    Q_UNUSED(window);
+#endif
+    return 96;
+}
+#endif
 
 SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, int streamHeight)
     : m_MultiController(prefs.multiController),
@@ -194,6 +218,9 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
 
 SdlInputHandler::~SdlInputHandler()
 {
+#ifdef AURORA_STREAM_RUNTIME
+    if (m_ClientDesktopCursor) clearRemoteCursors();
+#endif
     for (int i = 0; i < MAX_GAMEPADS; i++) {
         if (m_GamepadState[i].mouseEmulationTimer != 0) {
             Session::get()->notifyMouseEmulationMode(false);
@@ -265,6 +292,9 @@ void SdlInputHandler::raiseAllKeys()
 
 void SdlInputHandler::notifyMouseLeave()
 {
+#ifdef AURORA_STREAM_RUNTIME
+    syncClientDesktopCursor(false);
+#endif
     // SDL on Windows doesn't send the mouse button up until the mouse re-enters the window
     // after leaving it. This breaks some of the Aero snap gestures, so we'll capture it to
     // allow us to receive the mouse button up events later.
@@ -309,6 +339,9 @@ void SdlInputHandler::raiseAllMouseButtons()
 
 void SdlInputHandler::notifyFocusLost()
 {
+#ifdef AURORA_STREAM_RUNTIME
+    syncClientDesktopCursor(false);
+#endif
     // Release mouse cursor when another window is activated (e.g. by using ALT+TAB).
     // This lets user to interact with our window's title bar and with the buttons in it.
     // Doing this while the window is full-screen breaks the transition out of FS
@@ -395,16 +428,121 @@ void SdlInputHandler::enableClientDesktopCursor()
     if (m_AbsoluteMouseMode) {
         // The paired host confirmed the capture excludes its desktop pointer.
         m_MouseCursorCapturedVisibilityState = SDL_ENABLE;
+#ifdef AURORA_STREAM_RUNTIME
+        m_ClientDesktopCursor = true;
+        refreshClientDesktopCursor();
+#endif
     }
 }
 
+#ifdef AURORA_STREAM_RUNTIME
+void SdlInputHandler::clearRemoteCursors()
+{
+    SDL_SetCursor(SDL_GetDefaultCursor());
+    m_ActiveRemoteCursor = nullptr;
+    for (auto* cursor : m_RemoteCursors) SDL_FreeCursor(cursor);
+    m_RemoteCursors.clear();
+    m_RemoteCursorOrder = {};
+}
+
+void SdlInputHandler::applyRemoteCursorUpdate(const AuroraCursor::Update& update)
+{
+    if (update.unchanged) return;
+    m_HasRemoteCursorState = true;
+    m_RemoteCursorVisible = update.visible;
+    if (update.visible) {
+        m_ActiveRemoteShape = update.shape;
+        m_ActiveRemoteCursor = nullptr;
+    }
+    refreshClientDesktopCursor();
+}
+
+void SdlInputHandler::updateRemoteCursorForDisplay()
+{
+    const auto& shape = m_ActiveRemoteShape;
+    if (!m_RemoteCursorVisible || shape.rgba.isEmpty()) return;
+
+    const int dpi = localCursorDpi(m_Window);
+    if (dpi != m_RemoteCursorDpi) {
+        clearRemoteCursors();
+        m_RemoteCursorDpi = dpi;
+    }
+    if (m_ActiveRemoteCursor) return;
+
+    auto* cursor = m_RemoteCursors.value(shape.id);
+    if (!cursor) {
+#ifdef Q_OS_DARWIN
+        // SDL's Cocoa cursor uses the surface dimensions as logical points.
+        constexpr bool logicalPoints = true;
+#else
+        constexpr bool logicalPoints = false;
+#endif
+        const auto metrics = AuroraCursor::scaledMetrics(shape.size, shape.hotspot, shape.dpi, dpi, logicalPoints);
+        QImage image(reinterpret_cast<const uchar*>(shape.rgba.constData()), shape.size.width(), shape.size.height(),
+                     shape.size.width() * 4, QImage::Format_RGBA8888);
+        if (image.size() != metrics.size) {
+            image = image.scaled(metrics.size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                         .convertToFormat(QImage::Format_RGBA8888);
+        }
+        if (image.isNull()) return;
+
+        auto* surface = SDL_CreateRGBSurfaceWithFormatFrom(image.bits(), image.width(), image.height(),
+                                                           32, static_cast<int>(image.bytesPerLine()), SDL_PIXELFORMAT_RGBA32);
+        if (!surface) return;
+        cursor = SDL_CreateColorCursor(surface, metrics.hotspot.x(), metrics.hotspot.y());
+        SDL_FreeSurface(surface);
+        if (!cursor) return;
+        m_RemoteCursors.insert(shape.id, cursor);
+    }
+
+    m_ActiveRemoteCursor = cursor;
+    const auto evicted = m_RemoteCursorOrder.touch(shape.id);
+    if (!evicted.isEmpty()) {
+        auto* old = m_RemoteCursors.take(evicted);
+        if (SDL_GetCursor() == old) SDL_SetCursor(SDL_GetDefaultCursor());
+        SDL_FreeCursor(old);
+    }
+}
+
+void SdlInputHandler::refreshClientDesktopCursor()
+{
+    if (!m_ClientDesktopCursor || !m_AbsoluteMouseMode) return;
+
+    updateRemoteCursorForDisplay();
+    int x, y;
+    SDL_GetMouseState(&x, &y);
+    syncClientDesktopCursor(isMouseInVideoRegion(x, y));
+}
+
+void SdlInputHandler::syncClientDesktopCursor(bool inVideoRegion)
+{
+    if (!m_ClientDesktopCursor || !m_AbsoluteMouseMode) return;
+
+    inVideoRegion = inVideoRegion && isCaptureActive() && SDL_GetMouseFocus() == m_Window &&
+                    (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS);
+    if (inVideoRegion && ((m_HasRemoteCursorState && !m_RemoteCursorVisible) ||
+                          m_MouseCursorCapturedVisibilityState == SDL_DISABLE)) {
+        SDL_ShowCursor(SDL_DISABLE);
+        return;
+    }
+
+    SDL_SetCursor(inVideoRegion && m_ActiveRemoteCursor ? m_ActiveRemoteCursor : SDL_GetDefaultCursor());
+    SDL_ShowCursor(SDL_ENABLE);
+}
+#endif
+
 void SdlInputHandler::setCaptureActive(bool active)
 {
+#ifdef AURORA_STREAM_RUNTIME
+    const bool useClientCursor = m_ClientDesktopCursor && m_AbsoluteMouseMode;
+#else
+    constexpr bool useClientCursor = false;
+#endif
     if (active) {
         // If we're in relative mode, try to activate SDL's relative mouse mode
         if (m_AbsoluteMouseMode || SDL_SetRelativeMouseMode(SDL_TRUE) < 0) {
             // Relative mouse mode didn't work or was disabled, so we'll just hide the cursor
-            SDL_ShowCursor(m_MouseCursorCapturedVisibilityState);
+            if (!useClientCursor) SDL_ShowCursor(m_MouseCursorCapturedVisibilityState);
             m_FakeCaptureActive = true;
         }
 
@@ -432,7 +570,7 @@ void SdlInputHandler::setCaptureActive(bool active)
                 motionEvent.y = mouseY;
                 handleMouseMotionEvent(&motionEvent);
             }
-            else {
+            else if (!useClientCursor) {
                 SDL_ShowCursor(SDL_ENABLE);
             }
         }
@@ -446,7 +584,7 @@ void SdlInputHandler::setCaptureActive(bool active)
 #endif
         if (m_FakeCaptureActive) {
             // Display the cursor again
-            SDL_ShowCursor(SDL_ENABLE);
+            if (!useClientCursor) SDL_ShowCursor(SDL_ENABLE);
             m_FakeCaptureActive = false;
         }
         else {
@@ -454,6 +592,9 @@ void SdlInputHandler::setCaptureActive(bool active)
         }
     }
 
+#ifdef AURORA_STREAM_RUNTIME
+    refreshClientDesktopCursor();
+#endif
     // Update mouse pointer region constraints
     updatePointerRegionLock();
 
@@ -466,6 +607,7 @@ void SdlInputHandler::setAuroraVideoSize(int width, int height)
 {
     m_StreamWidth = width;
     m_StreamHeight = height;
+    refreshClientDesktopCursor();
 }
 
 void SdlInputHandler::enableAuroraDisplayPointer()

@@ -89,6 +89,12 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
 
         if (!SDL_GetRelativeMouseMode()) {
             m_MouseCursorCapturedVisibilityState = !m_MouseCursorCapturedVisibilityState;
+#ifdef AURORA_STREAM_RUNTIME
+            if (m_ClientDesktopCursor && m_AbsoluteMouseMode) {
+                refreshClientDesktopCursor();
+                break;
+            }
+#endif
             SDL_ShowCursor(m_MouseCursorCapturedVisibilityState);
         }
         else {

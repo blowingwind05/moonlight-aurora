@@ -198,10 +198,14 @@ private:
     {
         switch (message) {
         case WM_SETCURSOR:
-            // A foreign HWND can otherwise restore its Win32 class cursor after SDL hides it.
-            if (LOWORD(lParam) == HTCLIENT && SDL_ShowCursor(SDL_QUERY) == SDL_DISABLE) {
-                SetCursor(nullptr);
-                return TRUE;
+            if (LOWORD(lParam) == HTCLIENT) {
+                // Keep the foreign HWND from restoring a class cursor while hidden.
+                if (SDL_ShowCursor(SDL_QUERY) == SDL_DISABLE) {
+                    SetCursor(nullptr);
+                    return TRUE;
+                }
+                // Let SDL restore the current native cursor, including remote shapes.
+                return CallWindowProcW(current().m_SdlProc, hwnd, message, wParam, lParam);
             }
             break;
         case WM_LBUTTONDOWN:

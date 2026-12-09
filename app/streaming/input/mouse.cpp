@@ -91,7 +91,10 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
 void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 {
 #ifdef AURORA_STREAM_RUNTIME
-    if (Session::auroraDisplayInputPaused()) return;
+    if (Session::auroraDisplayInputPaused()) {
+        refreshClientDesktopCursor();
+        return;
+    }
 #endif
     if (!isCaptureActive()) {
         // Not capturing
@@ -162,7 +165,14 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 
         // Adjust the cursor visibility if applicable
         if (mouseInVideoRegion ^ m_MouseWasInVideoRegion) {
-            SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
+#ifdef AURORA_STREAM_RUNTIME
+            if (m_ClientDesktopCursor) {
+                syncClientDesktopCursor(mouseInVideoRegion);
+            } else
+#endif
+            {
+                SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
+            }
             if (!mouseInVideoRegion && buttonState != 0) {
                 // If we still have a button pressed on leave, wait for that to come up
                 // before we stop sending mouse position events.

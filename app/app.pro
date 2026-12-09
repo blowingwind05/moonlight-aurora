@@ -2,6 +2,13 @@ QT += core quick network quickcontrols2 svg
 
 contains(DEFINES, AURORA_STREAM_RUNTIME) {
     HEADERS += cli/aurora-stream.h
+    HEADERS += streaming/aurora-cursor-sync.h streaming/aurora-cursor-shape-codec.h
+    SOURCES += streaming/aurora-cursor-sync.cpp
+    win32 {
+        QT += zlib-private
+    } else {
+        LIBS += -lz
+    }
 }
 win32:contains(DEFINES, AURORA_STREAM_RUNTIME) {
     SOURCES += cli/aurora-windows-stream.cpp

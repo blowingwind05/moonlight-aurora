@@ -201,16 +201,21 @@ namespace {
     }
 }
 
-static NSTitlebarAccessoryViewController* reserveAuroraStreamTitleBar(NSWindow* window)
+static CGFloat auroraStreamTitleBarHeight(NSWindow* window)
 {
-    [window.contentView.superview layoutSubtreeIfNeeded];
-    NSButton* close = [window standardWindowButton:NSWindowCloseButton];
-    const CGFloat available = NSHeight(close.superview.bounds);
-    if (available <= 0 || available >= GroupHeight) return nil;
+    NSView* content = window.contentView;
+    if (!content) return 0;
+    const NSRect contentRect = [content convertRect:content.bounds toView:nil];
+    return NSHeight(window.frame) - NSMaxY(contentRect);
+}
+
+static NSTitlebarAccessoryViewController* reserveAuroraStreamTitleBar(NSWindow* window, CGFloat extraHeight)
+{
+    if (extraHeight < 0.5) return nil;
     auto* spacer = [[[NSTitlebarAccessoryViewController alloc] init] autorelease];
     spacer.layoutAttribute = NSLayoutAttributeBottom;
     spacer.automaticallyAdjustsSize = NO;
-    spacer.view = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, GroupHeight - available)] autorelease];
+    spacer.view = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, extraHeight)] autorelease];
     [window addTitlebarAccessoryViewController:spacer];
     return spacer;
 }
@@ -806,6 +811,8 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     AuroraQtTitleHost* _qtTitleHost;
     NSMenu* _displayMenu; // Borrowed for the duration of AppKit's popup tracking loop.
     NSTitlebarAccessoryViewController* _qtTitleSpacer;
+    BOOL _adjustingQtTitleSpacer;
+    int _qtTitleSpacerAttempts;
     QVariantMap _pendingPreferences; // One playback adjustment can be in flight at a time.
     QElapsedTimer _qtTitleProbe;
     BOOL _qtTitleFailed;
@@ -1168,10 +1175,36 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     }, Qt::QueuedConnection);
 }
 
+- (void)removeQtTitleSpacer
+{
+    if (!_qtTitleSpacer) return;
+    if (_window.styleMask & NSWindowStyleMaskTitled) {
+        const NSUInteger index = [_window.titlebarAccessoryViewControllers indexOfObjectIdenticalTo:_qtTitleSpacer];
+        if (index != NSNotFound) [_window removeTitlebarAccessoryViewControllerAtIndex:index];
+    }
+    [_qtTitleSpacer release];
+    _qtTitleSpacer = nil;
+}
+
 - (void)reserveQtTitleBar
 {
-    if (!_qtTitle || _qtTitleSpacer) return;
-    _qtTitleSpacer = [reserveAuroraStreamTitleBar(_window) retain];
+    if (!_qtTitle || _adjustingQtTitleSpacer || _nativeFullscreen ||
+        (_window.styleMask & NSWindowStyleMaskFullScreen) || !_window.toolbar.visible) return;
+    [_window.contentView.superview layoutSubtreeIfNeeded];
+    const CGFloat actual = auroraStreamTitleBarHeight(_window);
+    if (actual <= 0) return;
+    const CGFloat currentSpacer = _qtTitleSpacer && !_qtTitleSpacer.hidden ? NSHeight(_qtTitleSpacer.view.frame) : 0;
+    const CGFloat desiredSpacer = std::clamp(currentSpacer + (GroupHeight - actual), CGFloat(0), GroupHeight);
+    if (std::abs(desiredSpacer - currentSpacer) < 0.5) return;
+    _adjustingQtTitleSpacer = YES;
+    _qtTitleSpacerAttempts += 1;
+    [self removeQtTitleSpacer];
+    if (desiredSpacer >= 0.5) {
+        _qtTitleSpacer = [reserveAuroraStreamTitleBar(_window, desiredSpacer) retain];
+        [_window.contentView.superview layoutSubtreeIfNeeded];
+        if (auroraStreamTitleBarHeight(_window) <= actual + 0.25) [self removeQtTitleSpacer];
+    }
+    _adjustingQtTitleSpacer = NO;
 }
 
 - (void)hideQtTitleBar
@@ -1187,13 +1220,14 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)destroyQtTitleBarRemovingSpacer:(BOOL)removeSpacer
 {
     if (_qtTitleSpacer) {
-        if (removeSpacer && (_window.styleMask & NSWindowStyleMaskTitled)) {
-            const NSUInteger index = [_window.titlebarAccessoryViewControllers indexOfObjectIdenticalTo:_qtTitleSpacer];
-            if (index != NSNotFound) [_window removeTitlebarAccessoryViewControllerAtIndex:index];
+        if (removeSpacer) {
+            [self removeQtTitleSpacer];
+        } else {
+            [_qtTitleSpacer release];
+            _qtTitleSpacer = nil;
         }
-        [_qtTitleSpacer release];
-        _qtTitleSpacer = nil;
     }
+    _qtTitleSpacerAttempts = 0;
     if (!_qtTitle) return;
     qtTitleVisible = false;
     _qtTitleHost.quick = nullptr;
@@ -1342,6 +1376,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     if (!_window.toolbar.visible || [self fullscreenTransitioning] || _nativeFullscreen ||
         (_window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    const CGFloat currentHeight = auroraStreamTitleBarHeight(_window);
+    if (currentHeight > 0 && std::abs(currentHeight - GroupHeight) >= 0.5 &&
+        !_adjustingQtTitleSpacer && _qtTitleSpacerAttempts < 2) {
+        [self reserveQtTitleBar];
+    }
     NSView* video = _window.contentView;
     NSButton* close = [_window standardWindowButton:NSWindowCloseButton];
     NSButton* zoom = [_window standardWindowButton:NSWindowZoomButton];
@@ -1731,6 +1770,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     sendAction(streamWindowId, AuroraToolbarAction::SyncFullscreenChrome);
 }
 
+- (BOOL)floatingBallEnabled
+{
+    const auto setting = _companionState.value(QStringLiteral("fullScreenFloatingBall"));
+    return !setting.isValid() || setting.toBool();
+}
+
 - (void)syncFullscreenChrome
 {
     // SDL may dispatch Cocoa notifications inside its fullscreen call.
@@ -1745,7 +1790,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _qtTitleSpacer.hidden = YES;
         if (_window.toolbar.visible) _window.toolbar.visible = NO;
         [self hideQtTitleBar];
-        [self showFullscreenControls:YES];
+        [self showFullscreenControls:[self floatingBallEnabled]];
     } else {
         _qtTitleSpacer.hidden = NO;
         [self showFullscreenControls:NO];
@@ -1798,6 +1843,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)setCompanionState:(const QVariantMap&)state
 {
     _companionState = state;
+    if (_nativeFullscreen && ![self fullscreenTransitioning])
+        [self showFullscreenControls:[self floatingBallEnabled]];
     [self publishControlCenterState];
 }
 
@@ -2375,7 +2422,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)requestControlSetting:(const QString&)key value:(const QString&)value
 {
     if (!_hasPreferences || !_transport || _disconnectRequested || !_transport->context().activePlayback) return;
-    if (key == QLatin1String("auto-unlock") || key == QLatin1String("clipboard-sync")) {
+    if (key == QLatin1String("auto-unlock") || key == QLatin1String("clipboard-sync") ||
+        key == QLatin1String("fullscreen-floating-ball")) {
         if (value == QLatin1String("on") || value == QLatin1String("off")) {
             std::fprintf(stdout, "aurora-stream-setting/1\t%s\t%s\n", qPrintable(key), qPrintable(value));
             std::fflush(stdout);

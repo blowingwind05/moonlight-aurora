@@ -7,6 +7,9 @@
 #ifdef AURORA_STREAM_RUNTIME
 #include "aurora-connection-details.h"
 #include "aurora-capture-size.h"
+#include "aurora-cursor-sync.h"
+#include <QMutex>
+#include <memory>
 #endif
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
@@ -73,6 +76,13 @@
 #define SDL_CODE_GAMECONTROLLER_RUMBLE_TRIGGERS 102
 #define SDL_CODE_GAMECONTROLLER_SET_MOTION_EVENT_STATE 103
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
+#ifdef AURORA_STREAM_RUNTIME
+// 105 through 113 are reserved for AuroraToolbarAction.
+#define SDL_CODE_AURORA_CURSOR_UPDATE 114
+#ifdef Q_OS_DARWIN
+static_assert(static_cast<Sint32>(AuroraToolbarAction::ReverseScrollDirection) < SDL_CODE_AURORA_CURSOR_UPDATE);
+#endif
+#endif
 
 #include <openssl/rand.h>
 
@@ -1725,6 +1735,14 @@ bool Session::startConnectionAsync()
                                                !m_Preferences->multiController,
                                                rtspSessionUrl,
                                                requestClientCursor, requestDisplaySwitch);
+#ifdef AURORA_STREAM_RUNTIME
+        if (m_ClientCursorConfirmed) {
+            // Keep the same address, port, and pin used by the launch request.
+            m_ClientCursorAddress = http.address().address();
+            m_ClientCursorHttpsPort = http.httpsPort();
+            m_ClientCursorServerCert = http.serverCert();
+        }
+#endif
     } catch (const GfeHttpResponseException& e) {
         emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
         return false;
@@ -2142,8 +2160,40 @@ void Session::execInternal()
 #endif
 
     m_InputHandler->setWindow(m_Window);
+#ifdef AURORA_STREAM_RUNTIME
+    QMutex cursorUpdateMutex;
+    std::optional<AuroraCursor::Update> pendingCursorUpdate;
+    std::atomic_bool cursorWakeFailed{false};
+    std::unique_ptr<AuroraCursorSync> cursorSync;
+    const auto applyPendingCursorUpdate = [&] {
+        std::optional<AuroraCursor::Update> update;
+        {
+            QMutexLocker lock(&cursorUpdateMutex);
+            update.swap(pendingCursorUpdate);
+        }
+        if (update) m_InputHandler->applyRemoteCursorUpdate(*update);
+    };
+#endif
     if (m_ClientCursorConfirmed) {
         m_InputHandler->enableClientDesktopCursor();
+#ifdef AURORA_STREAM_RUNTIME
+        if (!m_ClientCursorServerCert.isNull() && m_ClientCursorHttpsPort) {
+            cursorSync = std::make_unique<AuroraCursorSync>(m_ClientCursorServerCert, m_ClientCursorAddress,
+                m_ClientCursorHttpsPort, [&](AuroraCursor::Update update) {
+                    {
+                        QMutexLocker lock(&cursorUpdateMutex);
+                        const bool alreadyPending = pendingCursorUpdate.has_value();
+                        pendingCursorUpdate = std::move(update);
+                        if (alreadyPending) return;
+                    }
+                    SDL_Event wake = {};
+                    wake.type = SDL_USEREVENT;
+                    wake.user.code = SDL_CODE_AURORA_CURSOR_UPDATE;
+                    if (SDL_PushEvent(&wake) != 1) cursorWakeFailed = true;
+                });
+            cursorSync->start();
+        }
+#endif
     }
 
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
@@ -2399,6 +2449,9 @@ void Session::execInternal()
 #endif
     SDL_Event event;
     for (;;) {
+#ifdef AURORA_STREAM_RUNTIME
+        if (cursorWakeFailed.exchange(false)) applyPendingCursorUpdate();
+#endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
         if (waitingForAuroraVideo) {
             QCoreApplication::processEvents(QEventLoop::AllEvents);
@@ -2620,6 +2673,11 @@ void Session::execInternal()
 
         case SDL_USEREVENT:
             switch (event.user.code) {
+#ifdef AURORA_STREAM_RUNTIME
+            case SDL_CODE_AURORA_CURSOR_UPDATE:
+                applyPendingCursorUpdate();
+                break;
+#endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
             case static_cast<Sint32>(AuroraToolbarAction::RouteSwitch):
                 if (!m_Preferences->quitAppAfter && !m_TransportLost.load() &&
@@ -2740,10 +2798,23 @@ void Session::execInternal()
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted = false;
                 }
+#ifdef AURORA_STREAM_RUNTIME
+                m_InputHandler->refreshClientDesktopCursor();
+#endif
                 break;
             case SDL_WINDOWEVENT_LEAVE:
                 m_InputHandler->notifyMouseLeave();
                 break;
+#ifdef AURORA_STREAM_RUNTIME
+            case SDL_WINDOWEVENT_ENTER:
+            case SDL_WINDOWEVENT_SIZE_CHANGED:
+            case SDL_WINDOWEVENT_MOVED:
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+            case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+#endif
+                m_InputHandler->refreshClientDesktopCursor();
+                break;
+#endif
             }
 
             presence.runCallbacks();
@@ -3043,6 +3114,9 @@ void Session::execInternal()
     }
 
 DispatchDeferredCleanup:
+#ifdef AURORA_STREAM_RUNTIME
+    cursorSync.reset();
+#endif
 #if defined(AURORA_STREAM_RUNTIME) && (defined(Q_OS_WIN32) || defined(Q_OS_DARWIN))
     unlockInput.cancel();
 #endif

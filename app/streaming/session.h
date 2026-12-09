@@ -13,6 +13,7 @@
 
 #ifdef AURORA_STREAM_RUNTIME
 #include <atomic>
+#include <QSslCertificate>
 #include "aurora-display-barrier.h"
 #endif
 
@@ -194,6 +195,11 @@ private:
     bool m_IsFullScreen;
     STREAM_CONFIGURATION m_StreamConfig;
     bool m_ClientCursorConfirmed = false;
+#ifdef AURORA_STREAM_RUNTIME
+    QString m_ClientCursorAddress;
+    quint16 m_ClientCursorHttpsPort = 0;
+    QSslCertificate m_ClientCursorServerCert;
+#endif
     DECODER_RENDERER_CALLBACKS m_VideoCallbacks;
     AUDIO_RENDERER_CALLBACKS m_AudioCallbacks;
     NvComputer* m_Computer;

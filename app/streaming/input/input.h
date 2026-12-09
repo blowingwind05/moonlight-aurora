@@ -5,6 +5,11 @@
 
 #include <SDL.h>
 
+#ifdef AURORA_STREAM_RUNTIME
+#include "streaming/aurora-cursor-shape-codec.h"
+#include <QHash>
+#endif
+
 struct GamepadState {
     SDL_GameController* controller;
     SDL_JoystickID jsId;
@@ -59,6 +64,10 @@ public:
 
     void setWindow(SDL_Window* window);
     void enableClientDesktopCursor();
+#ifdef AURORA_STREAM_RUNTIME
+    void applyRemoteCursorUpdate(const AuroraCursor::Update& update);
+    void refreshClientDesktopCursor();
+#endif
 
     void handleKeyEvent(SDL_KeyboardEvent* event);
 
@@ -219,6 +228,18 @@ private:
     bool m_AbsoluteMouseMode;
 #ifdef AURORA_STREAM_RUNTIME
     bool m_AuroraDisplayPointer = false;
+    bool m_ClientDesktopCursor = false;
+    bool m_HasRemoteCursorState = false;
+    bool m_RemoteCursorVisible = true;
+    int m_RemoteCursorDpi = 0;
+    SDL_Cursor* m_ActiveRemoteCursor = nullptr;
+    AuroraCursor::Shape m_ActiveRemoteShape;
+    QHash<QString, SDL_Cursor*> m_RemoteCursors;
+    AuroraCursor::LruOrder m_RemoteCursorOrder;
+
+    void syncClientDesktopCursor(bool inVideoRegion);
+    void updateRemoteCursorForDisplay();
+    void clearRemoteCursors();
 #endif
     bool m_AbsoluteTouchMode;
     bool m_DisabledTouchFeedback;
