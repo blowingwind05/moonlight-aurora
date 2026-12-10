@@ -1242,15 +1242,20 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!_qtTitle || _nativeFullscreen || !_window.toolbar.visible || [self fullscreenTransitioning] ||
         !_window.visible || !(_window.occlusionState & NSWindowOcclusionStateVisible)) return;
 
-    if (!_qtTitleFailed) {
-        NSView* view = _qtTitleHost.quickView;
+    NSView* view = _qtTitleHost.quickView;
+    if (!_qtTitleFailed && view) {
         // AppKit can reparent the title band or report intermediate bounds during layout.
-        if (!_qtTitleHasFrame || view.window != _window || NSIsEmptyRect(view.bounds))
+        if (!_qtTitleHasFrame || view.window != _window || view.hiddenOrHasHiddenAncestor || NSIsEmptyRect(view.bounds)) {
+            if (view.superview != _qtTitleHost) [_qtTitleHost addSubview:view];
+            _qtTitleHost.hidden = NO;
+            view.hidden = NO;
             [self positionQtTitleBar];
+        }
         return;
     }
 
-    qWarning("Aurora's Qt stream titlebar reported a scene graph error. Using the native toolbar.");
+    _qtTitleFailed = YES;
+    qWarning("Aurora's Qt stream titlebar lost its native view or scene graph. Using the native toolbar.");
     [self closeControlCenter];
     [self closeConnectionDetails];
     [self hideQtTitleBar];
