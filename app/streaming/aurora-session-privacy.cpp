@@ -1,5 +1,6 @@
 #include "aurora-session-privacy.h"
 #include "../AuroraStreamEntry.h"
+#include "../AuroraStreamSessionProtocol.h"
 #include "../backend/aurora-bitrate.h"
 #include "../backend/aurora-paired-control.h"
 #include "../backend/nvaddress.h"
@@ -143,7 +144,8 @@ QByteArray runAuroraDisplayCommand(const AuroraPrivacyTarget& target, const QStr
     if (!id.isEmpty())
         options.append(id);
     options.append(parameters);
-    return runAuroraSessionCommand(target, QStringLiteral("display-control"), options, 8194, live,
+    return runAuroraSessionCommand(target, QStringLiteral("display-control"), options,
+                                   Aurora::StreamSession::DisplaySnapshotMaxBytes, live,
                                    AuroraSessionCommandTimeoutMs, requestLive);
 }
 

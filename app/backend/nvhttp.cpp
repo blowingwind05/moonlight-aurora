@@ -4,6 +4,7 @@
 #endif
 #ifdef AURORA_STREAM_RUNTIME
 #include "../AuroraStreamEntry.h"
+#include "../AuroraStreamSessionProtocol.h"
 #include "../AuroraStreamSessionSafety.h"
 #include "aurora-bitrate.h"
 #include <QRegularExpression>
@@ -593,7 +594,7 @@ QByteArray NvHTTP::sendAuroraPrivacy(const QString& action, const QSslConfigurat
 QByteArray NvHTTP::sendAuroraDisplayControl(const QString& action, const QString& id,
                                           const QSslConfiguration& clientIdentity, int width, int height, int fps)
 {
-    constexpr qint64 maxResponse = 8192;
+    constexpr qint64 maxResponse = Aurora::StreamSession::DisplaySnapshotMaxBytes;
     bool notFound = false;
     const auto operation = QStringLiteral("operation=") + action;
     const bool createsWithId = action == QLatin1String("create") && !id.isEmpty();

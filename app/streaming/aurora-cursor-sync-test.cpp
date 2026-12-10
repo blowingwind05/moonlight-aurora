@@ -72,8 +72,11 @@ private slots:
         QByteArray rgba(MaxRgbaBytes, '\0');
         QRandomGenerator random(42);
         for (auto& byte : rgba) byte = static_cast<char>(random.generate() & 0xff);
-        const auto update = parse(bitmapReply(rgba, MaxShapeEdge, MaxShapeEdge));
+        auto reply = bitmapReply(rgba, MaxShapeEdge, MaxShapeEdge);
+        reply[QStringLiteral("dpi")] = 480;
+        const auto update = parse(reply);
         QVERIFY(update);
+        QCOMPARE(update->shape.dpi, 480);
         QCOMPARE(update->shape.rgba, rgba);
     }
 
@@ -92,8 +95,8 @@ private slots:
     void invalidMetadata()
     {
         const auto valid = bitmapReply(QByteArray(16, '\xff'));
-        const QJsonObject invalidValues{{QStringLiteral("width"), 129}, {QStringLiteral("height"), 0},
-            {QStringLiteral("hotX"), 2}, {QStringLiteral("hotY"), -1}, {QStringLiteral("dpi"), 385},
+        const QJsonObject invalidValues{{QStringLiteral("width"), MaxShapeEdge + 1}, {QStringLiteral("height"), 0},
+            {QStringLiteral("hotX"), 2}, {QStringLiteral("hotY"), -1}, {QStringLiteral("dpi"), MaxShapeDpi + 1},
             {QStringLiteral("shapeId"), QStringLiteral("0123456789ABCDEF")}};
         for (auto invalid = invalidValues.constBegin(); invalid != invalidValues.constEnd(); ++invalid) {
             auto reply = valid;

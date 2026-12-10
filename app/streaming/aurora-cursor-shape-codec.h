@@ -13,7 +13,8 @@
 
 namespace AuroraCursor {
 
-constexpr int MaxShapeEdge = 128;
+constexpr int MaxShapeEdge = 256;
+constexpr int MaxShapeDpi = 768;
 constexpr int MaxRgbaBytes = MaxShapeEdge * MaxShapeEdge * 4;
 constexpr int MaxCompressedBytes = MaxRgbaBytes + 1024;
 constexpr int MaxBase64Bytes = 4 * ((MaxCompressedBytes + 2) / 3);
@@ -100,7 +101,7 @@ inline std::optional<Update> parseResponse(const QByteArray& json)
     if (shape.size.isEmpty() || shape.size.width() > MaxShapeEdge || shape.size.height() > MaxShapeEdge ||
         shape.hotspot.x() < 0 || shape.hotspot.x() >= shape.size.width() ||
         shape.hotspot.y() < 0 || shape.hotspot.y() >= shape.size.height() ||
-        shape.dpi < 72 || shape.dpi > 384) {
+        shape.dpi < 72 || shape.dpi > MaxShapeDpi) {
         return {};
     }
 

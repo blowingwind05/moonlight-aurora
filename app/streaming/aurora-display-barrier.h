@@ -33,7 +33,7 @@ struct VideoFormat {
     {
         return width && width <= 7680 && !(width % 2) &&
                height && height <= 4320 && !(height % 2) &&
-               (fps == 30 || fps == 60 || fps == 120 || fps == 144);
+               fps >= 30 && fps <= 240;
     }
 };
 
@@ -43,7 +43,7 @@ using StreamSession::VideoFormatPrepareDenied;
 
 class VideoFormatInput {
 public:
-    enum class Decision { Accept, Drop, RequestIdr };
+    enum class Decision { Accept, Drop, RequestIdr, RestartAtIdr };
 
     void initialize(std::optional<uint32_t> firstFrame, int width, int height, bool paused)
     {
@@ -68,6 +68,8 @@ public:
         if (state == State::WaitingForIdr) {
             if (!idr) return Decision::RequestIdr;
             if (!state_.compare_exchange_strong(state, State::Open)) return Decision::Drop;
+            if (firstFrame_) firstFrame_ = frame;
+            return Decision::RestartAtIdr;
         }
         if (firstFrame_) firstFrame_ = frame;
         return Decision::Accept;

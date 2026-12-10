@@ -3129,8 +3129,7 @@ DispatchDeferredCleanup:
     auroraPointerPaused = false;
 #endif
 #if defined(Q_OS_DARWIN) && defined(AURORA_STREAM_RUNTIME)
-    // The macOS toolbar owns privacy state. Do not resume on another route
-    // while an operation is pending or the host's privacy state is uncertain.
+    // A lost transport can resume after pending display, bitrate and audio work settles.
     if (!m_AuroraPrivacy || !m_AuroraPrivacy->canKeepApplication() ||
         auroraSessionCaptureGainPending(m_Window)) {
         m_TransportLost.store(false);

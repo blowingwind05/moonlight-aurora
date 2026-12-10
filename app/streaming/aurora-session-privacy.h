@@ -75,7 +75,6 @@ struct AuroraSessionPrivacy {
 
     // Menu state belongs to the AppKit thread. The worker only reads live and target.
     AuroraPrivacyState state = AuroraPrivacyState::Unknown;
-    bool busy = false;
     bool bitrateBusy = false;
     bool safetyEnding = false;
     bool displayBusy = false;
@@ -87,7 +86,6 @@ struct AuroraSessionPrivacy {
     std::function<bool()> releaseDisplayInput;
 
     bool canKeepApplication() const {
-        return live && !busy && !bitrateBusy && !displayBusy && !safetyEnding &&
-            (state == AuroraPrivacyState::Off || state == AuroraPrivacyState::Unsupported);
+        return live && !bitrateBusy && !displayBusy && !safetyEnding;
     }
 };

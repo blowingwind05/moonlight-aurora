@@ -77,6 +77,7 @@ public:
         request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
         request.setRawHeader("Accept-Encoding", "identity");
+        request.setRawHeader("X-Aurora-Cursor-Version", "2");
         request.setTransferTimeout(6000);
 
         auto* reply = m_Reply = m_Network.get(request);
@@ -93,12 +94,19 @@ public:
             switch (status) {
             case 401:
             case 403:
+                QThread::currentThread()->quit();
+                return;
             case 404:
             case 405:
             case 501:
-                QThread::currentThread()->quit();
+                if (m_UnsupportedReply) QThread::currentThread()->quit();
+                else {
+                    m_UnsupportedReply = true;
+                    QTimer::singleShot(500, this, &CursorPoller::poll);
+                }
                 return;
             }
+            m_UnsupportedReply = false;
 
             if (status == 200 && reply->error() == QNetworkReply::NoError) {
                 auto update = AuroraCursor::parseResponse(reply->read(AuroraCursor::MaxReplyBytes + 1));
@@ -148,6 +156,7 @@ private:
     QHash<QString, AuroraCursor::Shape> m_Cache;
     AuroraCursor::LruOrder m_CacheOrder;
     quint64 m_Since = 0;
+    bool m_UnsupportedReply = false;
     int m_BackoffMs = 250;
 };
 

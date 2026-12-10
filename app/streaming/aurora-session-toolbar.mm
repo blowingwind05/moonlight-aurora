@@ -9,7 +9,6 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QCryptographicHash>
-#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QTemporaryDir>
@@ -814,7 +813,6 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     BOOL _adjustingQtTitleSpacer;
     int _qtTitleSpacerAttempts;
     QVariantMap _pendingPreferences; // One playback adjustment can be in flight at a time.
-    QElapsedTimer _qtTitleProbe;
     BOOL _qtTitleFailed;
     BOOL _qtTitleHasFrame;
     BOOL _qtTitleOwnsKeyboard;
@@ -859,7 +857,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)updateConnectionQuality:(BOOL)poor;
 - (void)configureSessionControls;
 - (void)syncControlState;
-- (BOOL)controlsNeedService;
+- (int)controlsWait:(int)idleWaitMs;
 - (BOOL)captureGainPending;
 - (BOOL)canRequestPlaybackReconfiguration;
 - (BOOL)canReplacePlayback;
@@ -1211,7 +1209,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     if (!_qtTitle) return;
     qtTitleVisible = false;
-    _qtTitleProbe.invalidate();
     [self restoreVideoFocus];
     _qtTitle->hide();
     _qtTitleHost.hidden = YES;
@@ -1243,32 +1240,17 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)checkQtTitleBar
 {
     if (!_qtTitle || _nativeFullscreen || !_window.toolbar.visible || [self fullscreenTransitioning] ||
-        !_window.visible || !(_window.occlusionState & NSWindowOcclusionStateVisible)) {
-        _qtTitleProbe.invalidate();
+        !_window.visible || !(_window.occlusionState & NSWindowOcclusionStateVisible)) return;
+
+    if (!_qtTitleFailed) {
+        NSView* view = _qtTitleHost.quickView;
+        // AppKit can reparent the title band or report intermediate bounds during layout.
+        if (!_qtTitleHasFrame || view.window != _window || NSIsEmptyRect(view.bounds))
+            [self positionQtTitleBar];
         return;
     }
 
-    if (!_qtTitleProbe.isValid()) _qtTitleProbe.start();
-    if (!_qtTitleFailed) {
-        NSView* view = _qtTitleHost.quickView;
-        const NSRect extent = [view convertRect:view.bounds toView:nil];
-        NSView* video = _window.contentView;
-        const NSRect videoRect = [video convertRect:video.bounds toView:nil];
-        const auto bandHeight = NSHeight(_window.frame) - NSMaxY(videoRect);
-        const BOOL correctPlacement = view.window == _window && !view.hiddenOrHasHiddenAncestor &&
-            std::abs(NSWidth(extent) - NSWidth(videoRect)) < 1 &&
-            std::abs(NSHeight(extent) - bandHeight) < 1 &&
-            std::abs(NSMinX(extent) - NSMinX(videoRect)) < 1 &&
-            std::abs(NSMinY(extent) - NSMaxY(videoRect)) < 1;
-        if (correctPlacement && _qtTitleHasFrame) {
-            _qtTitleProbe.restart();
-            return;
-        }
-        if (!_qtTitleProbe.hasExpired(1500)) return;
-    }
-
-    qWarning("Aurora's Qt stream titlebar could not present outside the video area. Using the native toolbar.");
-    _qtTitleFailed = YES;
+    qWarning("Aurora's Qt stream titlebar reported a scene graph error. Using the native toolbar.");
     [self closeControlCenter];
     [self closeConnectionDetails];
     [self hideQtTitleBar];
@@ -2503,7 +2485,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     requested.insert(key, value);
     const auto plan = display.planVideoFormat(current, requested, QSize(_encodedWidth, _encodedHeight));
     if (!plan) return NO;
-    if (![self canReplacePlayback]) return YES;
+    if (!_transport->core.privacy().allowsDisplayChanges() || _transport->core.bitrate().busy() || [self captureGainPending]) {
+        [self finishControlSetting:QStringLiteral("请等待当前会话操作完成")];
+        return YES;
+    }
     if (display.state().value(QStringLiteral("busy")).toBool()) {
         [self finishControlSetting:QStringLiteral("请等待当前会话操作完成")];
         return YES;
@@ -2520,12 +2505,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (BOOL)canReplacePlayback
 {
-    using PrivacyState = Aurora::Stream::Control::PrivacyState;
     const auto& core = _transport->core;
     if (!core.allowsPlaybackReplacement() || core.bitrate().busy() || [self captureGainPending]) {
-        const auto state = core.privacy().reportedState();
-        [self finishControlSetting:state == PrivacyState::Off || state == PrivacyState::Unsupported
-            ? QStringLiteral("请等待当前会话操作完成") : QStringLiteral("请关闭隐私保护并确认状态")];
+        [self finishControlSetting:QStringLiteral("请等待当前会话操作完成")];
         return NO;
     }
     return YES;
@@ -2932,7 +2914,6 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             mode == PrivacyState::DisplayOff ? AuroraPrivacyState::DisplayOff :
             mode == PrivacyState::Unsupported ? AuroraPrivacyState::Unsupported :
             mode == PrivacyState::Unavailable ? AuroraPrivacyState::Unavailable : AuroraPrivacyState::Unknown;
-        privacy->busy = core.privacy().busy();
         privacy->displayBusy = core.display().blocksPlaybackReplacement();
     }
     if (_qtTitle) {
@@ -2948,12 +2929,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self publishControlCenterState];
 }
 
-- (BOOL)controlsNeedService
+- (int)controlsWait:(int)idleWaitMs
 {
-    if (!_transport || !_transport->context().streaming) return NO;
-    const auto& core = _transport->core;
-    return core.privacy().needsService() || core.display().needsService() ||
-           core.safety().needsService() || core.bitrate().needsService();
+    if (!_transport || !_transport->context().streaming) return idleWaitMs;
+    return _transport->core.serviceWaitMs(idleWaitMs);
 }
 
 - (void)requestDisplay:(const QString&)operation id:(const QString&)id
@@ -3111,23 +3090,14 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
 
 int serviceAuroraQtChrome(SDL_Window* window, int idleWaitMs)
 {
-    auto* toolbar = auroraToolbar(nativeWindow(window));
-    const auto needsPump = [&] {
-        return qtTitleVisible || qtControlsVisible || qtAppearanceVisible ||
-               [toolbar controlsNeedService];
-    };
-    if (needsPump()) {
-        // Service pending AppKit callbacks with the chrome hidden, without consuming SDL's native events.
-        @autoreleasepool {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
-            toolbar = auroraToolbar(nativeWindow(window));
-            if (qtTitleVisible)
-                [toolbar checkQtTitleBar];
-        }
+    @autoreleasepool {
+        // A timer may be due even when all Qt views are closed.
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+        auto* toolbar = auroraToolbar(nativeWindow(window));
+        if (qtTitleVisible) [toolbar checkQtTitleBar];
+        if (qtTitleVisible || qtControlsVisible || qtAppearanceVisible) return std::min(idleWaitMs, 16);
+        return toolbar ? [toolbar controlsWait:idleWaitMs] : idleWaitMs;
     }
-    if (needsPump())
-        return std::min(idleWaitMs, 16);
-    return idleWaitMs;
 }
 
 bool auroraRouteLocalSessionKey(SDL_Window* window, const SDL_KeyboardEvent& key, bool captureActive)

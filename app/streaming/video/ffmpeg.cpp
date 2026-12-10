@@ -1615,6 +1615,13 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
     switch (m_AuroraVideoInput.receive(static_cast<uint32_t>(du->frameNumber), du->frameType == FRAME_TYPE_IDR)) {
     case Aurora::VideoFormatInput::Decision::Drop: return DR_OK;
     case Aurora::VideoFormatInput::Decision::RequestIdr: return DR_NEED_IDR;
+    case Aurora::VideoFormatInput::Decision::RestartAtIdr:
+        // submitDecodeUnit() runs on our pull decoder thread. Retire queued
+        // pictures and their metadata before submitting the first resumed IDR.
+        avcodec_flush_buffers(m_VideoDecoderCtx);
+        m_FrameInfoQueue.clear();
+        m_FramesOut = m_FramesIn;
+        break;
     case Aurora::VideoFormatInput::Decision::Accept: break;
     }
 #endif

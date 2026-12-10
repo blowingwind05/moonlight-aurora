@@ -76,12 +76,12 @@ int main()
     dxgi.clear();
     require(!dxgi.find(2, frame));
 
-    for (uint32_t fps : {30u, 60u, 120u, 144u})
+    for (uint32_t fps : {30u, 50u, 60u, 75u, 90u, 120u, 144u, 165u, 240u})
         require(VideoFormat{2560, 1440, fps}.valid());
     require(!VideoFormat{0, 1440, 60}.valid());
     require(!VideoFormat{1920, 1081, 60}.valid());
     require(!VideoFormat{7682, 4320, 120}.valid());
-    require(!VideoFormat{1920, 1080, 90}.valid());
+    require(!VideoFormat{1920, 1080, 241}.valid());
     require(serialAtOrAfter(0, 0));
     require(!serialAtOrAfter(0xffffffffu, 0));
     require(serialAtOrAfter(0, 0xffffffffu));
@@ -95,14 +95,15 @@ int main()
     require(previousVideo.decoded(1920, 1080, true) == Decision::Drop);
     previousVideo.pause(false);
     require(previousVideo.receive(3, false) == Decision::RequestIdr);
-    require(previousVideo.receive(4, true) == Decision::Accept);
+    require(previousVideo.receive(4, true) == Decision::RestartAtIdr);
+    require(previousVideo.receive(5, false) == Decision::Accept);
     require(previousVideo.decoded(1920, 1080, true) == Decision::Accept);
 
     VideoFormatInput newVideo;
     newVideo.initialize(0, 2560, 1440, false);
     require(newVideo.receive(0xffffffffu, true) == Decision::Drop);
     require(newVideo.receive(1, false) == Decision::RequestIdr);
-    require(newVideo.receive(2, true) == Decision::Accept);
+    require(newVideo.receive(2, true) == Decision::RestartAtIdr);
     require(newVideo.receive(1, true) == Decision::Drop);
     require(newVideo.decoded(1920, 1080, true) == Decision::RequestIdr);
     require(newVideo.decoded(2560, 1440, false) == Decision::RequestIdr);
