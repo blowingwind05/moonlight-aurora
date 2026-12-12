@@ -105,7 +105,7 @@ public:
                 if (active && stage_ == Stage::Ready) {
                     const bool decoded = decode(line_.data() + PrefixSize, used_ - PrefixSize);
                     wipeLine();
-                    if (decoded && printableUtf8() && tap(0xa0)) { // left Shift
+                    if (decoded && printableUtf8() && tap(0x20)) { // Space opens the sign-in screen.
                         stage_ = Stage::Text;
                         delay_.setRemainingTime(450, Qt::PreciseTimer);
                     } else {
@@ -134,9 +134,11 @@ public:
         }
         if (!delay_.hasExpired()) return;
         if (stage_ == Stage::Text) {
-            const int result = LiSendUtf8TextEvent(reinterpret_cast<const char *>(secret_.data()), length_);
+            // Remove the wake space if Windows already had a password field focused.
+            const bool sent = tap(0x08) &&
+                LiSendUtf8TextEvent(reinterpret_cast<const char *>(secret_.data()), length_) == 0;
             wipeSecret();
-            if (result != 0) {
+            if (!sent) {
                 finish(false);
                 return;
             }
