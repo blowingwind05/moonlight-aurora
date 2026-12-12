@@ -8,6 +8,7 @@
 #include "aurora-connection-details.h"
 #include "aurora-capture-size.h"
 #include "aurora-cursor-sync.h"
+#include <QJsonDocument>
 #include <QMutex>
 #include <memory>
 #endif
@@ -836,10 +837,14 @@ bool Session::initialize()
     m_StreamConfig.fps = m_Preferences->fps;
     m_StreamConfig.bitrate = m_Preferences->bitrateKbps;
 #ifdef AURORA_STREAM_RUNTIME
+    const auto settings = QJsonDocument::fromJson(qgetenv("AURORA_STREAM_PREFERENCES")).object();
+    const auto preset = AuroraDisplayControls::resolutionPreset(settings.value(QStringLiteral("resolution")).toString());
+    const QSize requestedSize(m_StreamConfig.width, m_StreamConfig.height);
     QSize captureSize;
     {
         QReadLocker locker(&m_Computer->lock);
-        captureSize = auroraStreamCaptureSize(m_Computer->auroraCaptureSize, m_Preferences->automaticCaptureSize);
+        captureSize = auroraStreamCaptureSize(m_Computer->auroraCaptureSize, m_Preferences->automaticCaptureSize,
+                                              requestedSize == preset ? preset : QSize{});
     }
     if (captureSize.isValid()) {
         m_StreamConfig.width = captureSize.width();
