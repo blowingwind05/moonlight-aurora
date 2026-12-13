@@ -9,23 +9,46 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <array>
-#include <cstring>
+#include <string_view>
 
-// Owned by one SDL playback loop. Teardown cancels both delayed input events.
+// Owned by one SDL playback loop. Teardown cancels all delayed input events.
 class AuroraUnlockInput {
-    static constexpr int PrefixSize = sizeof(Aurora::StreamSession::UnlockInputPrefix) - 1;
+    using Mode = Aurora::UnlockInputMode;
+    struct PasswordFrame {
+        std::string_view prefix;
+        Mode mode;
+    };
+    static constexpr PasswordFrame PasswordFrames[] = {
+        {Aurora::StreamSession::UnlockInputPrefix, Mode::Generic},
+        {Aurora::StreamSession::UnlockDirectInputPrefix, Mode::Direct},
+        {Aurora::StreamSession::UnlockWindowsInputPrefix, Mode::WindowsFallback},
+    };
+    static constexpr int MaxPrefixSize = sizeof(Aurora::StreamSession::UnlockDirectInputPrefix) - 1;
     static constexpr int EncodedLimit = 4 * ((Aurora::StreamSession::UnlockInputLimit + 2) / 3);
-    std::array<char, PrefixSize + EncodedLimit> line_{};
+    std::array<char, MaxPrefixSize + EncodedLimit> line_{};
     std::array<unsigned char, EncodedLimit / 4 * 3> secret_{};
     int used_ = 0, length_ = 0;
     bool discard_ = false;
-    enum class Stage { Ready, Text, Enter, Done } stage_ = Stage::Ready;
+    bool woke_ = false;
+    enum class Stage { Ready, Clear, Text, Enter, Done } stage_ = Stage::Ready;
     QDeadlineTimer delay_;
     void (*const acknowledge_)(const char*);
 
-    bool isUnlockFrame() const {
-        return used_ >= PrefixSize &&
-            std::memcmp(line_.data(), Aurora::StreamSession::UnlockInputPrefix, PrefixSize) == 0;
+    std::string_view line() const {
+        return {line_.data(), static_cast<std::size_t>(used_)};
+    }
+
+    const PasswordFrame *passwordFrame() const {
+        for (const auto &frame : PasswordFrames) {
+            if (line().rfind(frame.prefix, 0) == 0) return &frame;
+        }
+        return nullptr;
+    }
+
+    const char *incompleteFrameRejection() const {
+        using namespace Aurora::StreamSession;
+        if (line().rfind(UnlockWakeCommand, 0) == 0) return UnlockWakeRejected;
+        return passwordFrame() ? UnlockInputRejected : nullptr;
     }
 
     void wipeLine() {
@@ -45,7 +68,7 @@ class AuroraUnlockInput {
     }
 
     bool decode(const char *encoded, int size) {
-        if (!size || size % 4) return false;
+        if (size == 0 || size > EncodedLimit || size % 4) return false;
         int padding = (encoded[size - 1] == '=') + (encoded[size - 2] == '=');
         for (int i = 0; i < size - padding; ++i) {
             const char c = encoded[i];
@@ -68,10 +91,56 @@ class AuroraUnlockInput {
         return true;
     }
 
+    static bool sendKey(short vk, char action) {
+        return LiSendKeyboardEvent(static_cast<short>(0x8000 | vk), action, 0) == 0;
+    }
+
     static bool tap(short vk) {
-        const short key = static_cast<short>(0x8000 | vk);
-        if (LiSendKeyboardEvent(key, KEY_ACTION_DOWN, 0) != 0) return false;
-        return LiSendKeyboardEvent(key, KEY_ACTION_UP, 0) == 0;
+        return sendKey(vk, KEY_ACTION_DOWN) && sendKey(vk, KEY_ACTION_UP);
+    }
+
+    static bool clearWindowsField() {
+        constexpr short LeftControl = 0xa2;
+        if (!sendKey(LeftControl, KEY_ACTION_DOWN)) return false;
+        const bool selected = tap(0x41); // A
+        const bool released = sendKey(LeftControl, KEY_ACTION_UP);
+        return selected && released && tap(0x08); // Backspace
+    }
+
+    void sendText() {
+        const int result = LiSendUtf8TextEvent(reinterpret_cast<const char *>(secret_.data()), length_);
+        wipeSecret();
+        if (result != 0) {
+            finish(false);
+            return;
+        }
+        stage_ = Stage::Enter;
+        delay_.setRemainingTime(80, Qt::PreciseTimer);
+    }
+
+    void handlePassword(const PasswordFrame &frame, bool active) {
+        if (!active || stage_ != Stage::Ready) {
+            wipeLine();
+            acknowledge_(Aurora::StreamSession::UnlockInputRejected);
+            return;
+        }
+        const int prefixSize = static_cast<int>(frame.prefix.size());
+        const bool decoded = decode(line_.data() + prefixSize, used_ - prefixSize);
+        wipeLine();
+        if (decoded && printableUtf8()) {
+            if (frame.mode == Mode::Direct) {
+                sendText();
+                return;
+            }
+            const bool windows = frame.mode == Mode::WindowsFallback;
+            if (tap(windows ? 0x20 : 0x08)) { // Space or Backspace
+                stage_ = windows ? Stage::Clear : Stage::Text;
+                delay_.setRemainingTime(windows ? 480 : 450, Qt::PreciseTimer);
+                return;
+            }
+        }
+        wipeSecret();
+        acknowledge_(Aurora::StreamSession::UnlockInputRejected);
     }
 public:
     explicit AuroraUnlockInput(void (*acknowledge)(const char*)) : acknowledge_(acknowledge) {}
@@ -79,44 +148,39 @@ public:
     ~AuroraUnlockInput() { cancel(); }
 
     void cancel() {
-        const bool incompleteUnlock = isUnlockFrame();
+        const char *rejection = incompleteFrameRejection();
         wipeLine();
         wipeSecret();
         if (pending()) finish(false);
         else stage_ = Stage::Done;
-        if (incompleteUnlock) acknowledge_(Aurora::StreamSession::UnlockInputRejected);
+        if (rejection) acknowledge_(rejection);
     }
 
     template<class Command>
     void feed(char byte, bool active, Command command) {
+        using namespace Aurora::StreamSession;
         if (byte != '\n') {
             if (discard_) return;
             if (used_ < int(line_.size())) line_[used_++] = byte;
             else {
                 discard_ = true;
-                const bool unlock = isUnlockFrame();
+                const char *rejection = incompleteFrameRejection();
                 wipeLine();
-                if (unlock) acknowledge_(Aurora::StreamSession::UnlockInputRejected);
+                if (rejection) acknowledge_(rejection);
             }
             return;
         }
         if (!discard_) {
-            if (isUnlockFrame()) {
-                if (active && stage_ == Stage::Ready) {
-                    const bool decoded = decode(line_.data() + PrefixSize, used_ - PrefixSize);
-                    wipeLine();
-                    if (decoded && printableUtf8() && tap(0x20)) { // Space opens the sign-in screen.
-                        stage_ = Stage::Text;
-                        delay_.setRemainingTime(450, Qt::PreciseTimer);
-                    } else {
-                        wipeSecret();
-                        acknowledge_(Aurora::StreamSession::UnlockInputRejected);
-                    }
-                } else {
-                    wipeLine();
-                    acknowledge_(Aurora::StreamSession::UnlockInputRejected);
+            if (line().rfind(UnlockWakeCommand, 0) == 0) {
+                bool delivered = false;
+                if (line() == UnlockWakeCommand && active && stage_ == Stage::Ready && !woke_) {
+                    woke_ = true;
+                    delivered = tap(0x20); // Space
                 }
-            } else if (used_ <= Aurora::StreamSession::PairedControlRequestLimit) {
+                acknowledge_(delivered ? UnlockWakeDelivered : UnlockWakeRejected);
+            } else if (const auto *frame = passwordFrame()) {
+                handlePassword(*frame, active);
+            } else if (used_ <= PairedControlRequestLimit) {
                 command(QByteArray::fromRawData(line_.data(), used_));
             }
         }
@@ -124,7 +188,7 @@ public:
         discard_ = false;
     }
 
-    bool pending() const { return stage_ == Stage::Text || stage_ == Stage::Enter; }
+    bool pending() const { return stage_ != Stage::Ready && stage_ != Stage::Done; }
     void advance(bool active) {
         if (!pending()) return;
         if (!active) {
@@ -133,17 +197,16 @@ public:
             return;
         }
         if (!delay_.hasExpired()) return;
-        if (stage_ == Stage::Text) {
-            // Remove the wake space if Windows already had a password field focused.
-            const bool sent = tap(0x08) &&
-                LiSendUtf8TextEvent(reinterpret_cast<const char *>(secret_.data()), length_) == 0;
-            wipeSecret();
-            if (!sent) {
+        if (stage_ == Stage::Clear) {
+            if (!clearWindowsField()) {
+                wipeSecret();
                 finish(false);
                 return;
             }
-            stage_ = Stage::Enter;
-            delay_.setRemainingTime(80, Qt::PreciseTimer);
+            stage_ = Stage::Text;
+            delay_.setRemainingTime(60, Qt::PreciseTimer);
+        } else if (stage_ == Stage::Text) {
+            sendText();
         } else {
             finish(tap(0x0d)); // Return
         }
