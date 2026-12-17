@@ -776,6 +776,10 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 @private
     NSWindow* _window;  // Owned by SDL. The native window retains this controller.
     AuroraFloatingPanel* _floatingPanel;
+    AuroraFloatingPanel* _titlePanel;
+    CFTimeInterval _topEdgeSince;
+    CFTimeInterval _hideTitleAfter;
+    CFTimeInterval _nextTitleCheck;
     AuroraFloatingDock _floatingDock;
     NSTimer* _floatingStowTimer;
     BOOL _floatingStowed;
@@ -893,6 +897,9 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
 - (void)positionQtTitleBar;
 - (void)checkQtTitleBar;
 - (void)hideQtTitleBar;
+- (void)updateFullscreenTitleAt:(NSPoint)pointer time:(CFTimeInterval)now;
+- (BOOL)revealFullscreenTitle;
+- (int)serviceFullscreenTitle:(int)idleWaitMs;
 - (void)destroyQtTitleBarRemovingSpacer:(BOOL)removeSpacer;
 - (void)openControlsFrom:(NSView*)source keyboard:(BOOL)keyboard;
 - (void)showDetailsFrom:(NSView*)source bounds:(NSRect)bounds;
@@ -1207,11 +1214,18 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)hideQtTitleBar
 {
+    _topEdgeSince = 0;
+    _hideTitleAfter = 0;
     if (!_qtTitle) return;
     qtTitleVisible = false;
     [self restoreVideoFocus];
     _qtTitle->hide();
     _qtTitleHost.hidden = YES;
+    if (_titlePanel.parentWindow) {
+        [_qtTitleHost removeFromSuperviewWithoutNeedingDisplay];
+        [_window removeChildWindow:_titlePanel];
+        [_titlePanel orderOut:nil];
+    }
 }
 
 - (void)destroyQtTitleBarRemovingSpacer:(BOOL)removeSpacer
@@ -1272,6 +1286,15 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (stillLocal) return YES;
     if (_appearanceEditor) {
         if (key.type == SDL_KEYDOWN) _localKeys.set(code);
+        return YES;
+    }
+    const auto mods = key.keysym.mod;
+    if (_nativeFullscreen && key.type == SDL_KEYDOWN && key.keysym.scancode == SDL_SCANCODE_Z &&
+        (mods & KMOD_CTRL) && (mods & KMOD_ALT) && (mods & KMOD_SHIFT) && !(mods & KMOD_GUI) &&
+        !_controlCenter.visible && [self revealFullscreenTitle]) {
+        _localKeys.set(code);
+        _hideTitleAfter = CACurrentMediaTime() + 3.0;
+        sendAction(streamWindowId, AuroraToolbarAction::ReleaseMouse);
         return YES;
     }
     if (!_qtTitle || !_qtTitle->isVisible()) return NO;
@@ -1516,6 +1539,102 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     return screen ? NSIntersectionRect(video, screen.frame) : video;
 }
 
+// Reuse the windowed Qt band in a child panel. Changing the window's native
+// toolbar here would resize SDL's Metal surface during fullscreen playback.
+- (NSRect)fullscreenTitleFrame
+{
+    const NSRect video = [self fullscreenVideoBounds];
+    NSScreen* screen = _window.screen ?: NSScreen.mainScreen;
+    CGFloat top = NSMaxY(video);
+    if (@available(macOS 12.0, *)) {
+        top = std::min(top, NSMaxY(screen.frame) - screen.safeAreaInsets.top);
+    }
+    if ([NSMenu menuBarVisible])
+        top = std::min(top, NSMaxY(screen.frame) - NSStatusBar.systemStatusBar.thickness);
+    return NSMakeRect(NSMinX(video), top - GroupHeight, NSWidth(video), GroupHeight);
+}
+
+- (BOOL)revealFullscreenTitle
+{
+    if (!_nativeFullscreen || [self fullscreenTransitioning] || _disconnectRequested ||
+        !_window.visible || !_qtTitle || _qtTitleFailed) return NO;
+    const auto frame = [self fullscreenTitleFrame];
+    if (NSIsEmptyRect(frame)) return NO;
+    if (!_titlePanel) {
+        _titlePanel = [[AuroraFloatingPanel alloc] initWithContentRect:frame
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        _titlePanel.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                          NSWindowCollectionBehaviorIgnoresCycle;
+        _titlePanel.hidesOnDeactivate = YES;
+        _titlePanel.becomesKeyOnlyIfNeeded = YES;
+        _titlePanel.releasedWhenClosed = NO;
+        _titlePanel.hasShadow = NO;
+        _titlePanel.backgroundColor = rgb(0xedf1f8);
+    }
+    if (!NSEqualRects(_titlePanel.frame, frame)) [_titlePanel setFrame:frame display:YES];
+    if (_qtTitleHost.superview != _titlePanel.contentView)
+        [_titlePanel.contentView addSubview:_qtTitleHost];
+    _qtTitleHost.frame = _titlePanel.contentView.bounds;
+    const int width = qRound(NSWidth(frame));
+    _qtTitle->rootObject()->setProperty("leadingWindowInset", 12);
+    _qtTitle->rootObject()->setProperty("layoutWidth", width);
+    _qtTitle->resize(width, qRound(GroupHeight));
+    _qtTitleHost.hidden = NO;
+    if (_titlePanel.parentWindow != _window) [_window addChildWindow:_titlePanel ordered:NSWindowAbove];
+    _qtTitle->show();
+    qtTitleVisible = true;
+    return YES;
+}
+
+- (void)updateFullscreenTitleAt:(NSPoint)pointer time:(CFTimeInterval)now
+{
+    if (!_nativeFullscreen || [self fullscreenTransitioning] || !_qtTitle) return;
+    if (!NSApp.active || !_window.visible || !_window.onActiveSpace || _disconnectRequested) {
+        if (_titlePanel.parentWindow || _topEdgeSince) [self hideQtTitleBar];
+        return;
+    }
+    if (_controlCenter.visible || _connectionDetails.shown || _displayMenu || _appearanceEditor) {
+        _topEdgeSince = 0;
+        _hideTitleAfter = 0;
+        return;
+    }
+    const NSRect video = [self fullscreenVideoBounds];
+    const bool inside = pointer.x >= NSMinX(video) && pointer.x < NSMaxX(video) &&
+                        pointer.y <= NSMaxY(video) && pointer.y >= NSMinY(video);
+    if (_titlePanel.parentWindow) {
+        if (!NSEqualRects(_titlePanel.frame, [self fullscreenTitleFrame])) [self revealFullscreenTitle];
+        if (inside && pointer.y >= NSMinY(_titlePanel.frame) - 3) {
+            _hideTitleAfter = 0;
+        } else if (!_hideTitleAfter) {
+            _hideTitleAfter = now + 0.4;
+        } else if (now >= _hideTitleAfter) {
+            [self hideQtTitleBar];
+        }
+        return;
+    }
+    const bool enabled = _companionState.value(QStringLiteral("fullScreenTopBarReveal"), true).toBool();
+    if (!enabled || !inside || pointer.y < NSMaxY(video) - 4 || NSEvent.pressedMouseButtons) {
+        _topEdgeSince = 0;
+    } else if (!_topEdgeSince) {
+        _topEdgeSince = now;
+    } else if (now - _topEdgeSince >= 0.18) {
+        [self revealFullscreenTitle];
+        _topEdgeSince = 0;
+    }
+}
+
+- (int)serviceFullscreenTitle:(int)idleWaitMs
+{
+    if (!_nativeFullscreen || !_qtTitle || [self fullscreenTransitioning]) return idleWaitMs;
+    const auto now = CACurrentMediaTime();
+    if (now >= _nextTitleCheck) {
+        _nextTitleCheck = now + 0.05;
+        [self updateFullscreenTitleAt:NSEvent.mouseLocation time:now];
+    }
+    return std::min(50, idleWaitMs);
+}
+
 - (AuroraFloatingControlsButton*)floatingButton
 {
     return (AuroraFloatingControlsButton*)_floatingPanel.contentView;
@@ -1678,7 +1797,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if ([self fullscreenTransitioning]) return;
     if (_floatingPanel.parentWindow == _window) [self positionFullscreenControls];
     if (_appearanceEditor) [self positionControlCenter];
-    else if (_controlCenter.visible && _controlAnchor == _floatingPanel.contentView && [self updateQtControlCenterLimits])
+    else if (_controlCenter.visible && _nativeFullscreen && [self updateQtControlCenterLimits])
         [self positionControlCenter];
     else if (_controlCenter.visible) [self closeControlCenter];
     if (!_nativeFullscreen && !(_window.styleMask & NSWindowStyleMaskFullScreen))
@@ -1774,11 +1893,13 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
                         (SDL_GetWindowFlags(sdl) & SDL_WINDOW_FULLSCREEN);
     [self clearVideoAspectConstraint];
     if (_nativeFullscreen) {
+        [self prepareQtTitleBar];
         _qtTitleSpacer.hidden = YES;
         if (_window.toolbar.visible) _window.toolbar.visible = NO;
-        [self hideQtTitleBar];
+        if (!_titlePanel.parentWindow) [self hideQtTitleBar];
         [self showFullscreenControls:[self floatingBallEnabled]];
     } else {
+        if (_titlePanel.parentWindow) [self hideQtTitleBar];
         _qtTitleSpacer.hidden = NO;
         [self showFullscreenControls:NO];
         [self showIfWindowed];
@@ -1934,7 +2055,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     auto* root = _controlCenter.contentView;
     if (![self updateQtControlCenterLimits]) return NO;
     auto* menu = _qtControls->rootObject();
-    menu->setProperty("fullScreen", _showFloatingControls == YES);
+    menu->setProperty("fullScreen", _nativeFullscreen == YES);
     [self publishControlCenterState];
     _qtControls->showPage(_controlPage);
     QMetaObject::invokeMethod(menu, "layoutNativeHome");
@@ -1996,6 +2117,11 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (NSRect)controlCenterBounds
 {
+    if (_titlePanel.parentWindow && _controlAnchor == _qtTitleHost.quickView) {
+        NSRect bounds = [self fullscreenVideoBounds];
+        bounds.size.height = std::max(CGFloat(0), NSMinY(_titlePanel.frame) - NSMinY(bounds));
+        return bounds;
+    }
     if (_showFloatingControls && _controlAnchor && _controlAnchor == _floatingPanel.contentView) {
         const NSRect video = [self fullscreenVideoBounds];
         const NSRect orb = [self floatingOrbFrameInVideo:video stowed:NO];
@@ -2410,7 +2536,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     if (!_hasPreferences || !_transport || _disconnectRequested || !_transport->context().activePlayback) return;
     if (key == QLatin1String("auto-unlock") || key == QLatin1String("clipboard-sync") ||
-        key == QLatin1String("fullscreen-floating-ball")) {
+        key == QLatin1String("fullscreen-floating-ball") || key == QLatin1String("fullscreen-top-bar-reveal")) {
         if (value == QLatin1String("on") || value == QLatin1String("off")) {
             std::fprintf(stdout, "aurora-stream-setting/1\t%s\t%s\n", qPrintable(key), qPrintable(value));
             std::fflush(stdout);
@@ -2959,6 +3085,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     [self restoreFullscreenButton];
     [self closeControlCenter];
     _transport.reset();
+    [self hideQtTitleBar];
+    [_titlePanel release];
+    _titlePanel = nil;
     [self destroyQtTitleBarRemovingSpacer:NO];
     if (_qtControls) {
         auto* view = reinterpret_cast<NSView*>(_qtControls->winId());
@@ -3039,6 +3168,7 @@ void clearAuroraSessionToolbar(SDL_Window* window)
     [controller showFullscreenControls:NO];
     [controller cancelControlSettings];
     [controller closeConnectionDetails];
+    [controller hideQtTitleBar];
     [controller destroyQtTitleBarRemovingSpacer:YES];
     native.toolbar.delegate = nil;
     native.toolbar = nil;
@@ -3099,6 +3229,7 @@ int serviceAuroraQtChrome(SDL_Window* window, int idleWaitMs)
         // A timer may be due even when all Qt views are closed.
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
         auto* toolbar = auroraToolbar(nativeWindow(window));
+        if (toolbar) idleWaitMs = [toolbar serviceFullscreenTitle:idleWaitMs];
         if (qtTitleVisible) [toolbar checkQtTitleBar];
         if (qtTitleVisible || qtControlsVisible || qtAppearanceVisible) return std::min(idleWaitMs, 16);
         return toolbar ? [toolbar controlsWait:idleWaitMs] : idleWaitMs;
