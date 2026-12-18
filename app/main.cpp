@@ -20,6 +20,7 @@
 
 #ifdef AURORA_STREAM_RUNTIME
 #include "AuroraStreamEntry.h"
+#include "AuroraStreamOptions.h"
 #include "AuroraStreamSessionProtocol.h"
 #include "aurora_route.h"
 #include "qt-session/AuroraPrivacyArtwork.h"
@@ -1037,7 +1038,7 @@ int main(int argc, char *argv[])
     }
 #endif
 
-    const auto arguments = app.arguments();
+    auto arguments = app.arguments();
 #ifdef AURORA_STREAM_RUNTIME
     GlobalCommandLineParser::ParseResult commandLineParserResult;
     switch (operation) {
@@ -1048,6 +1049,17 @@ int main(int argc, char *argv[])
         commandLineParserResult = GlobalCommandLineParser::ListRequested;
         break;
     case AuroraStreamOperation::Stream:
+        if (qEnvironmentVariableIsSet(Aurora::Stream::OptionsKey)) {
+            const auto options = QJsonDocument::fromJson(qgetenv(Aurora::Stream::OptionsKey));
+            if (!options.isObject() || !Aurora::Stream::validLaunchOptions(options.object()))
+                return 2;
+#ifdef Q_OS_MACOS
+            constexpr bool viewer = true;
+#else
+            const bool viewer = qEnvironmentVariableIsSet("AURORA_EMBEDDED_SESSION");
+#endif
+            arguments.append(Aurora::Stream::engineArguments(options.object(), viewer, true));
+        }
         commandLineParserResult = GlobalCommandLineParser::StreamRequested;
         break;
     default:
