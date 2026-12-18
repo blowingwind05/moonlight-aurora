@@ -97,7 +97,7 @@ NSColor* rgb(unsigned color)
     }
     auto* sdl = SDL_CreateWindow(deviceName.UTF8String, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         qRound(width), qRound(height), SDL_WINDOW_HIDDEN | SDL_WINDOW_ALLOW_HIGHDPI |
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_METAL);
+        SDL_WINDOW_METAL);
     SDL_SysWMinfo info {};
     SDL_VERSION(&info.version);
     if (!sdl || !SDL_GetWindowWMInfo(sdl, &info) || info.subsystem != SDL_SYSWM_COCOA) {
@@ -116,6 +116,10 @@ NSColor* rgb(unsigned color)
     }
     playbackWindow = sdl;
     self.window.contentMinSize = NSMakeSize(400, 236);
+    // Keep the green fullscreen control available without AppKit resize edges.
+    self.window.collectionBehavior = (self.window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary)
+        | NSWindowCollectionBehaviorFullScreenPrimary;
+    [self.window standardWindowButton:NSWindowZoomButton].enabled = YES;
 
     if (auroraMacSessionChromeEnabled()) {
         auto qt = std::make_unique<AuroraConnectionView>(auroraMacSessionQml(QStringLiteral("MacConnectionStage.qml")));
