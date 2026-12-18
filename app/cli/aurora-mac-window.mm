@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "aurora-mac-window.h"
+#include "../AuroraStreamWindow.h"
 #include "streaming/aurora-session-toolbar.h"
 #include "qt-session/AuroraConnectionView.h"
 #include "qt-session/AuroraMacConnectionDrag.h"
@@ -74,6 +75,7 @@ NSColor* rgb(unsigned color)
     id _qtDragMonitor;
     NSView* _nativeStage;
     BOOL _stageAttached;
+    NSSize _initialFrameSize;
     id _closeTarget;
     SEL _closeAction;
     NSTextField* _title;
@@ -239,6 +241,7 @@ NSColor* rgb(unsigned color)
          progress:(BOOL)progress failure:(BOOL)failure offerQuit:(BOOL)offerQuit
 {
     [self attachStage];
+    if (_initialFrameSize.width == 0) _initialFrameSize = self.window.frame.size;
     if (_qtView) {
         using Stage = AuroraConnectionView::Stage;
         const auto state = progress ? Stage::Connecting : failure ? Stage::Failed : Stage::ConfirmQuit;
@@ -281,6 +284,28 @@ NSColor* rgb(unsigned color)
 - (void)hideConnection
 {
     SDL_HideWindow(playbackWindow);
+}
+
+- (void)fitInitialVideoWidth:(int)width height:(int)height
+{
+    NSWindow* window = self.window;
+    const NSRect frame = window.frame;
+    const NSSize initial = _initialFrameSize;
+    _initialFrameSize = NSZeroSize;
+    if (!NSEqualSizes(initial, frame.size) || !window.screen || window.inLiveResize ||
+        window.miniaturized || window.zoomed || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+
+    // Measure the actual SDL content after AppKit has installed the playback toolbar.
+    const auto rect = [](NSRect r) {
+        return QRect(qRound(r.origin.x), qRound(r.origin.y), qRound(r.size.width), qRound(r.size.height));
+    };
+    const QSize viewport = rect(window.contentView.bounds).size();
+    const NSSize minimum = window.contentMinSize;
+    const QSize minFrame = QSize(qRound(minimum.width), qRound(minimum.height)) + rect(frame).size() - viewport;
+    const QRect target = Aurora::Stream::initialVideoFrame(rect(frame), viewport, QSize(width, height),
+                                                           rect(window.screen.visibleFrame), minFrame);
+    if (target != rect(frame))
+        [window setFrame:NSMakeRect(target.x(), target.y(), target.width(), target.height()) display:YES];
 }
 
 - (void)showPlayback

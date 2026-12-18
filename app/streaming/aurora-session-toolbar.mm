@@ -1,4 +1,5 @@
 #include "aurora-session-toolbar.h"
+#include "../cli/aurora-mac-window.h"
 #include "aurora_preferences.h"
 #include "aurora-session-toolbar-layout.h"
 #include "aurora-connection-details.h"
@@ -3258,6 +3259,10 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
     }
 
     installSessionToolbar(native, controller, preserveWindowFrame);
+    if (preserveWindowFrame && [native.windowController isKindOfClass:[AuroraConnectWindow class]]) {
+        auto* stage = (AuroraConnectWindow*)native.windowController;
+        [stage fitInitialVideoWidth:videoWidth height:videoHeight];
+    }
     return true;
 }
 

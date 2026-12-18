@@ -2579,6 +2579,14 @@ void Session::execInternal()
                 nextEmbeddedPoll = SDL_GetTicks() + 80;
             }
             if (!embedded.videoRevealed()) {
+                // Report the negotiated size before the first one-second statistics window.
+                auto &monitor = AuroraConnectionMonitor::instance();
+                if (monitor.latest().width <= 0 && m_ActiveVideoWidth > 0 && m_ActiveVideoHeight > 0) {
+                    AuroraConnectionDetails initial;
+                    initial.width = m_ActiveVideoWidth;
+                    initial.height = m_ActiveVideoHeight;
+                    monitor.publish(initial);
+                }
                 embedded.revealVideo();
                 QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
             }
