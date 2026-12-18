@@ -5,6 +5,7 @@
 #include "aurora-session-privacy.h"
 #include "../backend/aurora-bitrate.h"
 #include "../session-control/SessionControlCore.h"
+#include "../session-control/SessionControlCodec.h"
 
 #include <QThreadPool>
 
@@ -135,6 +136,9 @@ public:
                         });
                     }
                     break;
+                case Command::VideoCadence:
+                    sent = session_->setVideoCadence && session_->setVideoCadence(static_cast<int>(first));
+                    break;
                 case Command::PrepareVideoFormat: {
                     const bool prepared = session_->prepareVideoFormat &&
                         session_->prepareVideoFormat(static_cast<int>(first), static_cast<int>(second), static_cast<int>(third));
@@ -191,10 +195,10 @@ private:
         case Operation::AppearanceReset: return appearanceResult(session, AuroraPrivacyAppearanceAction::Reset, {}, live);
         case Operation::DisplayControl: {
             const auto& display = request.display;
-            const auto id = display.createRequest ? display.createRequest : display.id;
-            const AuroraDisplayControls::VideoFormat format{display.width, display.height, display.fps};
-            const auto reply = runAuroraDisplayCommand(session.target, display.operation,
-                id ? QString::number(id) : QString(), session.live, format.valid() ? format.arguments() : QStringList{}, &live);
+            const auto args = Stream::Control::displayArguments(display);
+            if (!args) return {Status::InvalidAuthorization};
+            const auto reply = runAuroraDisplayCommand(session.target, display.operation, args->id,
+                session.live, args->format, &live);
             if (reply == "unsupported") return {Status::CapabilityUnavailable};
             if (reply.isEmpty()) return {Status::Unconfirmed};
             Result result{Status::DisplayReported};
@@ -203,6 +207,8 @@ private:
         }
         case Operation::BitrateStatus:
         case Operation::BitrateSet:
+            if ((request.operation == Operation::BitrateSet) != request.bitrate.has_value())
+                return {Status::InvalidAuthorization};
             return bitrateResult(session, request.bitrate, live);
         case Operation::SessionSafety:
             return safetyResult(session, request, live);
@@ -254,56 +260,19 @@ private:
         if (change)
             request = {change->session.toLatin1(), QByteArray::number(change->kbps), change->revision};
         const auto reply = runAuroraBitrateCommand(session.target, request, session.live, &live);
-        if (reply == "unsupported") return {Status::CapabilityUnavailable};
-        if (reply == "stale") return {Status::BitrateStale};
-        if (reply == "busy") return {Status::BitrateBusy};
-        if (reply == "pending") return {Status::BitratePending};
-        if (reply == "expired") return {Status::BitrateExpired};
-        if (reply == "rejected") return {Status::BitrateRejected};
-        if (reply == "failed") return {Status::BitrateFailed};
-        AuroraBitrate::Confirmation confirmation;
-        if (!AuroraBitrate::parseConfirmation(request, reply, confirmation))
-            return {Status::Unconfirmed};
-        Result result{change ? Status::BitrateApplied : Status::BitrateReported};
-        result.bitrate = Stream::Control::VideoBitrate{QString::fromLatin1(confirmation.session),
-            confirmation.requestedKbps, confirmation.encoderKbps, confirmation.maximumKbps, confirmation.revision};
-        return result;
+        return Stream::Control::bitrateReply(change, reply);
     }
 
     static Result safetyResult(const AuroraSessionPrivacy& session, const Request& request, const std::atomic<bool>& live)
     {
-        QString action;
-        int timeout = AuroraSessionCommandTimeoutMs;
-        switch (request.safetyAction) {
-        case SafetyAction::Status: action = QStringLiteral("status"); timeout = AuroraSessionStatusTimeoutMs; break;
-        case SafetyAction::MuteOn: action = QStringLiteral("mute-on"); break;
-        case SafetyAction::MuteOff: action = QStringLiteral("mute-off"); break;
-        case SafetyAction::RestoreOn: action = QStringLiteral("restore-on"); break;
-        case SafetyAction::RestoreOff: action = QStringLiteral("restore-off"); break;
-        case SafetyAction::LockOn: action = QStringLiteral("lock-on"); break;
-        case SafetyAction::LockOff: action = QStringLiteral("lock-off"); break;
-        case SafetyAction::Finish: action = QStringLiteral("finish"); timeout = 1200; break;
-        case SafetyAction::GainStatus: action = QStringLiteral("gain-status"); timeout = AuroraSessionStatusTimeoutMs; break;
-        case SafetyAction::GainSet:
-            if (!request.audioGain) return {Status::InvalidAuthorization};
-            action = QStringLiteral("gain-%1").arg(*request.audioGain);
-            timeout = AuroraSessionStatusTimeoutMs;
-            break;
-        }
+        const auto action = Stream::Control::safetyArgument(request.safetyAction, request.audioGain);
+        if (action.isEmpty()) return {Status::InvalidAuthorization};
+        const bool gain = request.safetyAction == SafetyAction::GainStatus || request.safetyAction == SafetyAction::GainSet;
+        const int timeout = request.safetyAction == SafetyAction::Finish ? 1200 :
+            (gain || request.safetyAction == SafetyAction::Status) ? AuroraSessionStatusTimeoutMs : AuroraSessionCommandTimeoutMs;
         const auto reply = runAuroraSessionSafetyCommand(session.target, session.target.safetySessionId, action,
                                                         session.live, timeout, &live);
-        if (reply == "unsupported") return {Status::CapabilityUnavailable};
-        if (reply == "unavailable") return {Status::SafetyUnavailable};
-        if (reply == "pending") return {Status::SafetyPending};
-        if (reply == "rejected") return {Status::SafetyRejected};
-        if (reply == "failed") return {Status::SafetyFailed};
-        const std::string_view response(reply.constData(), static_cast<std::size_t>(reply.size()));
-        Result result{Status::SafetyReported};
-        if (request.safetyAction == SafetyAction::GainStatus || request.safetyAction == SafetyAction::GainSet)
-            result.audioGain = StreamSession::parseCaptureGain(response);
-        else
-            result.safety = StreamSession::parseSafetyState(response);
-        return result.audioGain || result.safety ? result : Result{Status::Unconfirmed};
+        return Stream::Control::safetyReply(reply, gain);
     }
 
     QJsonObject preferences_;

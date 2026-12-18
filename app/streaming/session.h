@@ -67,6 +67,7 @@ public:
     // These actions are scoped to the active SDL worker and its thread.
     static bool pauseAuroraDisplayInput();
     static bool prepareAuroraVideoFormat(uint32_t width, uint32_t height, uint32_t fps);
+    static bool setAuroraVideoCadence(int fps);
     static bool queueAuroraDisplayBarrier(uint32_t generation, uint32_t firstFrame);
     static bool releaseAuroraDisplayInput();
     static bool auroraDisplayInputPaused();

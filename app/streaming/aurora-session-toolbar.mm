@@ -1,4 +1,5 @@
 #include "aurora-session-toolbar.h"
+#include "aurora_preferences.h"
 #include "aurora-session-toolbar-layout.h"
 #include "aurora-connection-details.h"
 #include "aurora-mac-session-transport.h"
@@ -51,20 +52,15 @@ namespace {
 
     bool playbackReconfigurationKey(const QByteArray& key)
     {
-        return key == "resolution" || key == "fps" || key == "video-codec" || key == "hdr" ||
-               key == "audio-config" || key == "audio-on-host" || key == "bitrate" || key == "absolute-mouse";
+        return !key.contains('\0') && aurora_preference_playback(key.constData());
     }
 
     QByteArray playbackReconfigurationRecord(const QByteArray& key, const QByteArray& value)
     {
-        constexpr int recordLimit = 128;
-        const QByteArray prefix(Aurora::StreamSession::Reconfigure);
-        if (!playbackReconfigurationKey(key) || value.isEmpty() ||
-            value.size() > recordLimit - prefix.size() - key.size() - 2 ||
-            !std::all_of(value.cbegin(), value.cend(), [](char c) { return c >= '!' && c <= '~'; })) {
-            return {};
-        }
-        return prefix + key + '\t' + value + '\n';
+        if (key.contains('\0') || value.contains('\0')) return {};
+        char record[AURORA_SETTING_LINE_MAX + 1];
+        const auto size = aurora_reconfigure_write(record, sizeof(record), key.constData(), value.constData());
+        return QByteArray(record, int(size));
     }
 
     // Shared by the Cocoa owner and in-flight workers. The directory survives
@@ -1969,6 +1965,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const bool settingsPending = active && (!_pendingPreferences.isEmpty() || _transport->context().videoSettingsPending);
     const QVariantMap state{
         {QStringLiteral("companion"), _companionState},
+        {QStringLiteral("adaptiveKbps"), bitrate.temporaryRate() ? bitrateSettings.value("effectiveBitrateKbps").toInt() : 0},
         {QStringLiteral("preferences"), _transport->preferences().toVariantMap()},
         {QStringLiteral("pendingPreferences"), active ? _pendingPreferences : QVariantMap{}},
         {QStringLiteral("videoSettingsPending"), settingsPending},
@@ -2536,7 +2533,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     if (!_hasPreferences || !_transport || _disconnectRequested || !_transport->context().activePlayback) return;
     if (key == QLatin1String("auto-unlock") || key == QLatin1String("clipboard-sync") ||
-        key == QLatin1String("fullscreen-floating-ball") || key == QLatin1String("fullscreen-top-bar-reveal")) {
+        key == QLatin1String("fullscreen-floating-ball") || key == QLatin1String("fullscreen-top-bar-reveal") ||
+        key == QLatin1String("adaptive-bitrate")) {
         if (value == QLatin1String("on") || value == QLatin1String("off")) {
             std::fprintf(stdout, "aurora-stream-setting/1\t%s\t%s\n", qPrintable(key), qPrintable(value));
             std::fflush(stdout);
@@ -2601,14 +2599,17 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (void)requestPlaybackReconfiguration:(const QString&)value forKey:(const QString&)key
 {
     if (![self beginControlSetting:key value:value]) return;
-    if (![self tryVideoFormat:value forKey:key])
-        [self requestPlaybackReconnect:value forKey:key];
+    if (key == QLatin1String("resolution") || key == QLatin1String("fps")) {
+        if (![self tryVideoFormat:value forKey:key])
+            [self finishControlSetting:QStringLiteral("当前会话无法调整画面，已保留原设置。")];
+        return;
+    }
+    [self requestPlaybackReconnect:value forKey:key];
 }
 
 - (BOOL)tryVideoFormat:(const QString&)value forKey:(const QString&)key
 {
-    if ((key != QLatin1String("resolution") && key != QLatin1String("fps")) ||
-        !_transport->canSwitchDisplays() || !privacy->prepareVideoFormat)
+    if (key != QLatin1String("resolution") && key != QLatin1String("fps"))
         return NO;
     auto& display = _transport->core.display();
     const auto current = _transport->preferences().toVariantMap();
@@ -2616,11 +2617,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     requested.insert(key, value);
     const auto plan = display.planVideoFormat(current, requested, QSize(_encodedWidth, _encodedHeight));
     if (!plan) return NO;
-    if (!_transport->core.privacy().allowsDisplayChanges() || _transport->core.bitrate().busy() || [self captureGainPending]) {
+    if (!_transport->core.privacy().allowsDisplayChanges() || _transport->core.bitrate().changing()) {
         [self finishControlSetting:QStringLiteral("请等待当前会话操作完成")];
         return YES;
     }
-    if (display.state().value(QStringLiteral("busy")).toBool()) {
+    const auto state = display.state();
+    if (state.value(QStringLiteral("busy")).toBool()) {
         [self finishControlSetting:QStringLiteral("请等待当前会话操作完成")];
         return YES;
     }
@@ -2628,6 +2630,13 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         [self finishControlSetting:QString()];
         return YES;
     }
+    // Same-size cadence changes need no decoder or pointer callbacks. The
+    // transport still validates Pause if a refreshed inventory requires it.
+    const auto active = AuroraDisplayControls::videoFormat(state);
+    const bool cadence = state.value(QStringLiteral("canSetFps")).toBool() && active.valid() &&
+        active.width == plan->format.width && active.height == plan->format.height;
+    if (!cadence && (!_transport->canSwitchDisplays() || !privacy->prepareVideoFormat))
+        return NO;
     if (!display.beginDisplaySwitch(plan->displayId, plan->format)) return NO;
     _transport->videoFormatPending = true;
     [self syncControlState];
@@ -2680,13 +2689,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     if (!_transport->videoFormatPending || _pendingPreferences.isEmpty() ||
         _disconnectRequested || !_transport->context().activePlayback) return;
     _transport->videoFormatPending = false;
-    if (fallback && [self canRequestPlaybackReconfiguration]) {
-        const auto key = _pendingPreferences.firstKey();
-        [self requestPlaybackReconnect:_pendingPreferences.value(key).toString() forKey:key];
-    } else {
-        [self finishControlSetting:applied ? QString() :
-            (message.isEmpty() ? QStringLiteral("被控端未确认画面设置。") : message)];
-    }
+    Q_UNUSED(fallback);
+    [self finishControlSetting:applied ? QString() :
+        (message.isEmpty() ? QStringLiteral("被控端未确认画面设置。") : message)];
 }
 
 - (void)playbackReconfigurationDenied
@@ -2728,9 +2733,10 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     const auto key = QStringLiteral("bitrate");
     const auto value = QString::number(kbps);
     const int saved = _transport->preferences().value(key).toString().toInt();
-    if (kbps == (live ? live->requestedKbps : saved) || ![self beginControlSetting:key value:value]) return;
+    if ((kbps == (live ? live->requestedKbps : saved) && !bitrate.temporaryRate()) ||
+        ![self beginControlSetting:key value:value]) return;
     if (bitrate.statusChecked() && (!live || kbps > live->maxRequestedKbps)) {
-        [self requestPlaybackReconnect:value forKey:key];
+        [self finishControlSetting:QStringLiteral("当前会话不支持此码率。")];
         return;
     }
     using Change = Aurora::SessionControl::BitrateSessionController::Change;
@@ -2782,11 +2788,18 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 {
     const auto details = AuroraConnectionMonitor::instance().latest();
     std::vector<std::pair<NSString*, NSString*>> rows;
+    const auto path = _companionState.value(QStringLiteral("networkPath")).toString();
+    if (!path.isEmpty()) rows.emplace_back(@"连接路径", path.toNSString());
     if (details.width > 0 && details.height > 0) {
         rows.emplace_back(@"画面分辨率", [NSString stringWithFormat:@"%d × %d", details.width, details.height]);
     }
     if (details.fpsHundredths > 0) rows.emplace_back(@"接收帧率", [NSString stringWithFormat:@"%.1f fps", details.fpsHundredths / 100.0]);
     if (details.videoKbps > 0) rows.emplace_back(@"接收码率", [NSString stringWithFormat:@"%.1f Mbps", details.videoKbps / 1000.0]);
+    if (_transport) {
+        const auto& budget = _transport->core.bitrate();
+        if (budget.temporaryRate() && budget.liveBitrate())
+            rows.emplace_back(@"自适应目标", [NSString stringWithFormat:@"%.1f Mbps", budget.liveBitrate()->requestedKbps / 1000.0]);
+    }
     if (details.lossHundredths >= 0) rows.emplace_back(@"网络丢帧", [NSString stringWithFormat:@"%.1f%%", details.lossHundredths / 100.0]);
     if (details.codec >= 1 && details.codec <= 3) {
         NSArray<NSString*>* codecs = @[@"H.264", @"HEVC (H.265)", @"AV1"];
@@ -2993,7 +3006,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         if (_disconnectRequested || !_transport->context().activePlayback) return;
         const auto& live = _transport->core.bitrate().liveBitrate();
         // Retain the last confirmed selection even if a later status read loses live support.
-        if (live) _transport->savePreference(QStringLiteral("bitrate"), QString::number(live->requestedKbps));
+        if (live && !_transport->core.bitrate().temporaryRate())
+            _transport->savePreference(QStringLiteral("bitrate"), QString::number(live->requestedKbps));
         [self publishControlCenterState];
     });
     QObject::connect(&core.bitrate(), &BitrateSessionController::changeFinished, &core,
@@ -3003,11 +3017,29 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
             else if (!_disconnectRequested)
                 [self publishControlCenterState]; // The unsupported write may have started a status read.
         });
-    QObject::connect(&core.bitrate(), &BitrateSessionController::liveChangeUnsupported, &core, [self](int kbps) {
+    QObject::connect(&core.bitrate(), &BitrateSessionController::liveChangeUnsupported, &core, [self](int) {
         if (!_disconnectRequested && _transport->context().activePlayback &&
             _pendingPreferences.contains(QStringLiteral("bitrate")))
-            [self requestPlaybackReconnect:QString::number(kbps) forKey:QStringLiteral("bitrate")];
+            [self finishControlSetting:QStringLiteral("当前会话不支持调整码率。")];
     });
+
+    // Keep the controller on the same event loop as manual requests. The
+    // decoder only publishes a timestamped sample; the menu need not be open.
+    auto* sampling = new QTimer(&core);
+    QObject::connect(sampling, &QTimer::timeout, &core,
+        [self, last = std::chrono::steady_clock::now()]() mutable {
+            const auto sample = AuroraConnectionMonitor::instance().latest();
+            if (sample.sampledAt <= last) return;
+            last = sample.sampledAt;
+            if (_disconnectRequested || !_transport || !_pendingPreferences.isEmpty() ||
+                _transport->core.display().switchActive() || [self captureGainPending] ||
+                std::chrono::steady_clock::now() - last > std::chrono::seconds(2)) return;
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(last.time_since_epoch()).count();
+            _transport->core.bitrate().setAdaptiveEnabled(_companionState.value(QStringLiteral("adaptiveBitrateEnabled"), true).toBool());
+            _transport->core.bitrate().observeNetwork(ms, {sample.fpsHundredths, sample.videoKbps,
+                sample.lossHundredths, sample.decodeMicroseconds, sample.roundTripMs, sample.poor});
+        });
+    sampling->start(500);
 
     // Start the reads before the first menu opens, including in immersive fullscreen.
     core.display().discover();
@@ -3063,7 +3095,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 - (int)controlsWait:(int)idleWaitMs
 {
     if (!_transport || !_transport->context().streaming) return idleWaitMs;
-    return _transport->core.serviceWaitMs(idleWaitMs);
+    return _transport->core.serviceWaitMs(_transport->core.bitrate().liveLimitKbps() > 0 ?
+        qMin(idleWaitMs, 500) : idleWaitMs);
 }
 
 - (void)requestDisplay:(const QString&)operation id:(const QString&)id

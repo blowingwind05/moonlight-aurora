@@ -1636,8 +1636,13 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
     }
     else {
         // Any frame number greater than m_LastFrameNumber + 1 represents a dropped frame
-        m_ActiveWndVideoStats.networkDroppedFrames += du->frameNumber - (m_LastFrameNumber + 1);
-        m_ActiveWndVideoStats.totalFrames += du->frameNumber - (m_LastFrameNumber + 1);
+#ifdef AURORA_STREAM_RUNTIME
+        const auto missing = aurora_missing_frames(m_LastFrameNumber, du->frameNumber);
+#else
+        const auto missing = du->frameNumber - (m_LastFrameNumber + 1);
+#endif
+        m_ActiveWndVideoStats.networkDroppedFrames += missing;
+        m_ActiveWndVideoStats.totalFrames += missing;
         m_LastFrameNumber = du->frameNumber;
     }
 
@@ -1655,14 +1660,11 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
             details.codec = (m_VideoFormat & VIDEO_FORMAT_MASK_H264) ? 1 :
                             (m_VideoFormat & VIDEO_FORMAT_MASK_H265) ? 2 :
                             (m_VideoFormat & VIDEO_FORMAT_MASK_AV1) ? 3 : 0;
-            details.fpsHundredths = static_cast<int>(stats.receivedFrames * 100000.0 / elapsedMs);
-            details.videoKbps = static_cast<int>(stats.auroraReceivedVideoBytes * 8 / elapsedMs);
-            if (stats.totalFrames) {
-                details.lossHundredths = static_cast<int>(stats.networkDroppedFrames * 10000.0 / stats.totalFrames);
-            }
-            if (stats.decodedFrames) {
-                details.decodeMicroseconds = static_cast<int>(stats.totalDecodeTime * 1000.0 / stats.decodedFrames);
-            }
+            const auto rates = aurora_receive_rates(stats.receivedFrames, stats.auroraReceivedVideoBytes, elapsedMs);
+            details.fpsHundredths = rates.fpsHundredths;
+            details.videoKbps = rates.receivedKbps;
+            details.lossHundredths = aurora_frame_loss(stats.networkDroppedFrames, stats.totalFrames);
+            details.decodeMicroseconds = aurora_average_decode_us(uint64_t(stats.totalDecodeTime) * 1000, stats.decodedFrames);
             uint32_t rtt, variance;
             if (LiGetEstimatedRttInfo(&rtt, &variance)) details.roundTripMs = static_cast<int>(rtt);
             AuroraConnectionMonitor::instance().publish(details);
@@ -1797,6 +1799,12 @@ bool FFmpegVideoDecoder::canConfirmAuroraPresentation() const
 bool FFmpegVideoDecoder::lastAuroraPresentedFrame(uint32_t& frame)
 {
     return canConfirmAuroraPresentation() && m_FrontendRenderer->lastAuroraPresentedFrame(frame);
+}
+
+void FFmpegVideoDecoder::setAuroraVideoCadence(int fps)
+{
+    m_StreamFps = fps;
+    if (m_Pacer) m_Pacer->setVideoCadence(fps);
 }
 
 void FFmpegVideoDecoder::pauseAuroraVideo(bool paused)

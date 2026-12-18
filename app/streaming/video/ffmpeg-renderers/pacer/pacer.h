@@ -30,6 +30,9 @@ public:
     ~Pacer();
 
     void submitFrame(AVFrame* frame);
+#ifdef AURORA_STREAM_RUNTIME
+    void setVideoCadence(int fps);
+#endif
 
     bool initialize(SDL_Window* window, int maxVideoFps, bool enablePacing);
 

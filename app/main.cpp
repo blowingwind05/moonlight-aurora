@@ -21,6 +21,7 @@
 #ifdef AURORA_STREAM_RUNTIME
 #include "AuroraStreamEntry.h"
 #include "AuroraStreamSessionProtocol.h"
+#include "aurora_route.h"
 #include "qt-session/AuroraPrivacyArtwork.h"
 #endif
 
@@ -437,7 +438,7 @@ static AuroraPairedControlResult executePairedControl(const QStringList& args, b
     if ((displays && args.size() != 4 && args.size() != 5 && args.size() != 8) ||
             (!bitrate && !appearance && !displays && !safety && args.size() != 4)) {
         const char* actions = displays ?
-            "list|create [request-id]|select <id>|remove <id>|configure <id> <width> <height> <fps>" :
+            "list|create [request-id]|select <id>|remove <id>|configure|cadence <id> <width> <height> <fps>" :
             probe ? "sample|access" : privacy ? "status|on|off|display-off" : "restart|shutdown";
         return {2, "Usage: AuroraStream --aurora-runtime " + command.toUtf8() + " <ip:port> <host-uuid> <" + actions + ">"};
     }
@@ -457,7 +458,7 @@ static AuroraPairedControlResult executePairedControl(const QStringList& args, b
         displayFormat = {args[5].toInt(), args[6].toInt(), args[7].toInt()};
     const bool validDisplay = displays && ((args.size() == 4 && (action == "list" || action == "create")) ||
         (args.size() == 5 && (action == "create" || action == "select" || action == "remove") &&
-         validDisplayId) || (args.size() == 8 && action == "configure" && validDisplayId &&
+         validDisplayId) || (args.size() == 8 && (action == "configure" || action == "cadence") && validDisplayId &&
          displayFormat.valid() && args.mid(5) == displayFormat.arguments()));
     const bool probeAccess = probe && action == "access";
     const auto endpoint = QRegularExpression(QStringLiteral(
@@ -521,8 +522,7 @@ static AuroraPairedControlResult executePairedControl(const QStringList& args, b
             return {4, "Aurora could not confirm the paired control endpoint."};
         }
         if (probe) {
-            std::array<qint64, 3> measured{};
-            int successful = 0;
+            std::array<int32_t, 3> measured{-1, -1, -1};
             const size_t sampleCount = probeAccess ? 1 : measured.size();
             for (size_t trial = 0; trial < sampleCount; ++trial) {
                 if (stopped())
@@ -533,22 +533,21 @@ static AuroraPairedControlResult executePairedControl(const QStringList& args, b
                     if (!verifyPairedHost()) {
                         return {4, {}};
                     }
-                    measured[successful++] = timer.elapsed();
+                    measured[trial] = static_cast<int32_t>(timer.elapsed());
                 } catch (const QtNetworkReplyException&) {
                     // A timeout or connection failure is an unsuccessful sample.
                 }
             }
             if (stopped())
                 return {4, {}};
+            const auto quality = aurora_route_measure(measured.data());
             if (probeAccess) {
-                if (successful != 1)
+                if (measured[0] < 0)
                     return {4, {}};
                 return {0, "aurora-route-access/1,authorized"};
             }
-            std::sort(measured.begin(), measured.begin() + successful);
-            const qint64 median = successful
-                ? (measured[(successful - 1) / 2] + measured[successful / 2]) / 2 : 0;
-            return {0, "aurora-route/1," + QByteArray::number(successful) + ',' + QByteArray::number(median)};
+            return {0, "aurora-route/1," + QByteArray::number(quality.successfulChecks) + ',' +
+                       QByteArray::number(quality.medianMilliseconds)};
         }
         if (safety)
             return {0, http.sendAuroraSessionSafety(safetySessionId, action, clientIdentity)};

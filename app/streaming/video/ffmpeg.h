@@ -33,6 +33,7 @@ public:
     bool canConfirmAuroraPresentation() const override;
     bool lastAuroraPresentedFrame(uint32_t& frame) override;
     void pauseAuroraVideo(bool paused) override;
+    void setAuroraVideoCadence(int fps) override;
 #ifdef Q_OS_DARWIN
     bool hasAuroraReadyFrame() const override;
 #endif

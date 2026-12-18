@@ -89,6 +89,7 @@ public:
     virtual bool canConfirmAuroraPresentation() const { return false; }
     virtual bool lastAuroraPresentedFrame(uint32_t&) { return false; }
     virtual void pauseAuroraVideo(bool) {}
+    virtual void setAuroraVideoCadence(int) {}
 #ifdef Q_OS_DARWIN
     virtual bool hasAuroraReadyFrame() const { return false; }
 #endif

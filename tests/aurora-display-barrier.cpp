@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../app/streaming/aurora-display-barrier.h"
+#include "../app/streaming/aurora-video-format.h"
 
 #include <cstdlib>
 #include <cstdio>
@@ -15,6 +16,15 @@ static void require(bool result)
 int main()
 {
     using namespace Aurora;
+    for (const int format : {VIDEO_FORMAT_H264, VIDEO_FORMAT_H265, VIDEO_FORMAT_H265_MAIN10,
+                             VIDEO_FORMAT_AV1_MAIN8, VIDEO_FORMAT_AV1_MAIN10}) {
+        require(canReconfigureVideo(format, true));
+        require(!canReconfigureVideo(format, false));
+    }
+    require(!canReconfigureVideo(0, true));
+    require(!canReconfigureVideo(VIDEO_FORMAT_AV1_MAIN8 | VIDEO_FORMAT_AV1_MAIN10, true));
+    require(!canReconfigureVideo(VIDEO_FORMAT_MASK_AV1, true));
+    require(!canReconfigureVideo(0x4000, true)); // Unrecognized AV1 profile.
     DisplayBarrier barrier;
     PresentedFrame renderer;
     uint32_t frame;
@@ -40,11 +50,15 @@ int main()
     require(markers.size() == 1 && markers[0].first == 0xffffffffu && markers[0].second == 1);
     require(!sample());
     require(!barrier.queue(1, 1)); // Host has yet to authorize release.
-    require(barrier.release() && !barrier.release());
+    require(barrier.releaseInput(true, true, true));
+    require(barrier.releaseInput(false, false, false)); // Retry after a lost acknowledgment.
+    require(!barrier.releaseInput(true, false, false));
+    require(!barrier.releaseInput(false, false, true));
     require(barrier.pause());
     require(!barrier.queue(0xffffffffu, 1)); // Duplicate after release.
     require(!barrier.queue(0xfffffffeu, 1));
     require(barrier.queue(1, 2)); // 0 is reserved, generation wraps to 1.
+    require(!barrier.releaseInput(true, true, true) && barrier.pending());
     require(!sample());
     require(barrier.release());
     renderer.record(2);
@@ -144,5 +158,24 @@ int main()
     require(commands[1] == std::make_tuple(Command::Present, 3u, 0u, 0u));
     require(commands[2] == std::make_tuple(Command::PrepareVideoFormat, 0u, 0u, 0u));
     require(commands[3] == commands[2]);
-    std::puts("PASS display barrier, format preparation, presentation IDs, and private pipe framing");
+    commands.clear();
+    const std::string cadence = StreamSession::VideoCadence;
+    require(cadence == "aurora-video-cadence,");
+    feed("aurora-video-ca");
+    feed("dence,12");
+    require(commands.empty());
+    feed("0\n" + cadence + "60\n" + cadence + "60\n");
+    require(commands.size() == 3);
+    require(commands[0] == std::make_tuple(Command::VideoCadence, 120u, 0u, 0u));
+    require(commands[1] == std::make_tuple(Command::VideoCadence, 60u, 0u, 0u));
+    require(commands[2] == commands[1]);
+    commands.clear();
+    for (const auto* invalid : {"", "0", "060", "-1", "+1", "60.0", "60 ", "60\r", "60,1",
+                                "2147483648", "4294967296"}) {
+        feed(cadence + invalid + "\n");
+    }
+    feed(cadence + std::string(100, '9') + "\n" + cadence + "144\n");
+    require(commands.size() == 1);
+    require(commands.front() == std::make_tuple(Command::VideoCadence, 144u, 0u, 0u));
+    std::puts("PASS display barrier, format preparation, cadence, presentation IDs, and private pipe framing");
 }

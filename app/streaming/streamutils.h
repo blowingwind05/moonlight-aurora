@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SDL.h>
+#include "aurora_video.h"
 
 // SDL_FRect wasn't added until 2.0.10
 #if !SDL_VERSION_ATLEAST(2, 0, 10)
@@ -21,6 +22,11 @@ public:
 
     static
     void scaleSourceToDestinationSurface(SDL_Rect* src, SDL_Rect* dst);
+
+    static aurora_video_pointer_t mapVideoPointer(const SDL_Rect& dst, int x, int y)
+    {
+        return aurora_video_pointer_map({float(dst.x), float(dst.y), float(dst.w), float(dst.h)}, float(x), float(y));
+    }
 
     static
     void screenSpaceToNormalizedDeviceCoords(SDL_FRect* rect, int viewportWidth, int viewportHeight);

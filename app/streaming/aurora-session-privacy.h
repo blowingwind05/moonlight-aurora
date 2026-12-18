@@ -82,6 +82,7 @@ struct AuroraSessionPrivacy {
     // Installed by the live SDL worker, used only from its owner thread.
     std::function<bool()> pauseDisplayInput;
     std::function<bool(int, int, int)> prepareVideoFormat;
+    std::function<bool(int)> setVideoCadence;
     std::function<bool(quint32, quint32)> presentDisplayAfter;
     std::function<bool()> releaseDisplayInput;
 

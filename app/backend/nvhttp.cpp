@@ -7,7 +7,10 @@
 #include "../AuroraStreamSessionProtocol.h"
 #include "../AuroraStreamSessionSafety.h"
 #include "aurora-bitrate.h"
-#include <QRegularExpression>
+#include "aurora_video.h"
+#include "aurora_session.h"
+#include "aurora_presence.h"
+#include "aurora_identity.h"
 #endif
 #include <Limelight.h>
 
@@ -41,8 +44,7 @@ static constexpr qint64 AURORA_PAIRED_RESPONSE_LIMIT = 64;
 #ifdef AURORA_STREAM_RUNTIME
 static bool isAuroraSafetySessionId(const QString& sessionId)
 {
-    static const QRegularExpression pattern(QStringLiteral(R"(\A[0-9a-f]{32}\z)"));
-    return pattern.match(sessionId).hasMatch();
+    return AuroraBitrate::validSession(sessionId.toLatin1());
 }
 #endif
 
@@ -90,7 +92,7 @@ bool NvHTTP::hasAuthenticatedHostFingerprint()
 {
 #ifdef AURORA_STREAM_HOST_IDENTITY
     const auto fingerprint = qgetenv("AURORA_GAMESTREAM_HOST_CERTIFICATE_SHA256");
-    return fingerprint.size() == 64 && QByteArray::fromHex(fingerprint).toHex() == fingerprint;
+    return aurora_certificate_pin(fingerprint.constData(), fingerprint.size(), true, nullptr);
 #else
     return false;
 #endif
@@ -329,10 +331,8 @@ NvHTTP::startApp(QString verb,
     const bool offerDisplaySwitch = requestDisplaySwitch && pairedEndpoint;
     QString auroraQuery;
 #ifdef AURORA_STREAM_RUNTIME
-    if (pairedEndpoint && (verb == "launch" || verb == "resume")) {
-        if (!isGfe) {
-            auroraQuery += QStringLiteral("&auroraVideoBitrateLimitKbps=") + QString::number(AuroraBitrate::MaxKbps);
-        }
+    const bool offerSessionControls = pairedEndpoint && (verb == "launch" || verb == "resume");
+    if (offerSessionControls) {
         const auto sessionId = qEnvironmentVariable("AURORA_STREAM_SAFETY_SESSION");
         if (isAuroraSafetySessionId(sessionId)) {
             auroraQuery += QStringLiteral("&auroraSafetySession=") + sessionId;
@@ -343,11 +343,24 @@ NvHTTP::startApp(QString verb,
 
     memcpy(&riKeyId, streamConfig->remoteInputAesIv, sizeof(riKeyId));
     riKeyId = qFromBigEndian(riKeyId);
+#ifdef AURORA_STREAM_RUNTIME
+    char fields[AURORA_LAUNCH_FIELDS_SIZE];
+    const aurora_launch_options_t options{
+        streamConfig->width, streamConfig->height, streamConfig->fps, isGfe,
+        (streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) != 0, -1,
+        sops, localAudio, uint32_t(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(streamConfig->audioConfiguration)),
+        gamepadMask, persistGameControllersOnDisconnect, offerClientCursor, offerDisplaySwitch, offerSessionControls};
+    if (!aurora_launch_fields(fields, sizeof(fields), &options))
+        return false;
+#endif
 
     QString response =
             openConnectionToString(m_BaseUrlHttps,
                                    verb,
                                    "appid="+QString::number(appId)+
+#ifdef AURORA_STREAM_RUNTIME
+                                   QString::fromLatin1(fields)+
+#else
                                    "&mode="+QString::number(streamConfig->width)+"x"+
                                    QString::number(streamConfig->height)+"x"+
                                    // Using an FPS value over 60 causes SOPS to default to 720p60,
@@ -356,8 +369,10 @@ NvHTTP::startApp(QString verb,
                                    // on GFE 3.20.3. We don't need this hack for Sunshine.
                                    QString::number((streamConfig->fps > 60 && isGfe) ? 0 : streamConfig->fps)+
                                    "&additionalStates=1&sops="+QString::number(sops ? 1 : 0)+
+#endif
                                    "&rikey="+QByteArray(streamConfig->remoteInputAesKey, sizeof(streamConfig->remoteInputAesKey)).toHex()+
                                    "&rikeyid="+QString::number(riKeyId)+
+#ifndef AURORA_STREAM_RUNTIME
                                    ((streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) ?
                                        "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" :
                                         "")+
@@ -368,6 +383,7 @@ NvHTTP::startApp(QString verb,
                                    "&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+
                                    (offerClientCursor ? QStringLiteral("&auroraClientCursor=1") : QString())+
                                    (offerDisplaySwitch ? QStringLiteral("&auroraDisplaySwitch=1") : QString())+
+#endif
                                    auroraQuery + LiGetLaunchUrlQueryParameters(),
                                    LAUNCH_TIMEOUT_MS);
 
@@ -376,8 +392,36 @@ NvHTTP::startApp(QString verb,
     // Throws if the request failed
     verifyResponseStatus(response);
 
+#ifdef AURORA_STREAM_RUNTIME
+    QXmlStreamReader reader(response);
+    aurora_launch_reply_t reply{};
+    while (!reader.atEnd() && !reader.isStartElement()) {
+        if (reader.readNext() == QXmlStreamReader::DTD) reader.raiseError();
+    }
+    if (!reader.isStartElement() || reader.qualifiedName() != QStringLiteral("root") ||
+        !reader.namespaceUri().isEmpty()) {
+        throw GfeHttpResponseException(-1, "Malformed launch response");
+    }
+    const auto status = reader.attributes().value("status_code").toString().toUtf8();
+    while (reader.readNextStartElement()) {
+        if (!reader.namespaceUri().isEmpty()) {
+            reader.raiseError();
+            break;
+        }
+        const auto name = reader.qualifiedName().toString().toUtf8();
+        const auto value = reader.readElementText().toUtf8();
+        aurora_launch_child(&reply, name.constData(), value.constData());
+    }
+    while (!reader.atEnd()) reader.readNext();
+    const char *url = aurora_launch_url(&reply, status.constData(), verb == "resume");
+    if (reader.hasError() || !url || (verb != "launch" && verb != "resume"))
+        throw GfeHttpResponseException(-1, "Invalid encrypted launch response");
+    rtspSessionUrl = QString::fromLatin1(url);
+    return offerClientCursor && reply.client_cursor;
+#else
     rtspSessionUrl = getXmlString(response, "sessionUrl0");
     return offerClientCursor && getXmlString(response, "AuroraClientCursor") == QLatin1String("1");
+#endif
 }
 
 void
@@ -528,9 +572,18 @@ NvHTTP::getBoxArt(int appId)
 
 QByteArray NvHTTP::getAuroraWallpaper(const QString& revision)
 {
+#ifdef AURORA_STREAM_RUNTIME
+    constexpr qint64 maxBytes = AURORA_WALLPAPER_MAX_BYTES;
+    char query[AURORA_WALLPAPER_QUERY_SIZE];
+    if (revision.contains(QChar::Null) || !aurora_wallpaper_query(revision.toLatin1().constData(), query, sizeof(query)))
+        throw GfeHttpResponseException(400, "Invalid wallpaper revision");
+    QScopedPointer<QNetworkReply> reply(openConnection(m_BaseUrlHttps, "aurora-wallpaper",
+        QString::fromLatin1(query), AURORA_WALLPAPER_TIMEOUT_MS, NvLogLevel::NVLL_ERROR, maxBytes));
+#else
     constexpr qint64 maxBytes = 512 * 1024;
     QScopedPointer<QNetworkReply> reply(openConnection(m_BaseUrlHttps, "aurora-wallpaper",
         "revision=" + revision, 3500, NvLogLevel::NVLL_ERROR, maxBytes));
+#endif
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     if (status == 204) {
         return {};
@@ -579,6 +632,8 @@ QByteArray NvHTTP::sendAuroraPrivacy(const QString& action, const QSslConfigurat
     QScopedPointer<QNetworkReply> reply(openAuroraPairedPost("aurora-session-privacy", "action=" + action,
         clientIdentity, AURORA_PAIRED_RESPONSE_LIMIT, &notFound));
     if (notFound) {
+        if (action != "status")
+            throw GfeHttpResponseException(404, "Privacy change unavailable");
         return QByteArrayLiteral("unsupported");
     }
     const auto response = reply->read(AURORA_PAIRED_RESPONSE_LIMIT + 1);
@@ -596,21 +651,18 @@ QByteArray NvHTTP::sendAuroraDisplayControl(const QString& action, const QString
 {
     constexpr qint64 maxResponse = Aurora::StreamSession::DisplaySnapshotMaxBytes;
     bool notFound = false;
-    const auto operation = QStringLiteral("operation=") + action;
-    const bool createsWithId = action == QLatin1String("create") && !id.isEmpty();
-    auto query = operation + (id.isEmpty() ? QString() :
-        (createsWithId ? QStringLiteral("&request=") : QStringLiteral("&id=")) + id);
-    if (action == QLatin1String("configure"))
-        query += QStringLiteral("&width=%1&height=%2&fps=%3").arg(width).arg(height).arg(fps);
-    QScopedPointer<QNetworkReply> reply(openAuroraPairedPost(createsWithId
-        ? QStringLiteral("aurora-session-displays-v2") : QStringLiteral("aurora-session-displays"),
-        query, clientIdentity, maxResponse, &notFound));
+    aurora_display_query_t request{};
+    if ((!id.isEmpty() && (!id.toUInt() || QString::number(id.toUInt()) != id)) ||
+        !aurora_display_query_build(action.toLatin1().constData(), id.toUInt(), width, height, fps, &request))
+        throw GfeHttpResponseException(400, "Invalid display command");
+    QScopedPointer<QNetworkReply> reply(openAuroraPairedPost(QString::fromLatin1(request.path),
+        QString::fromLatin1(request.query), clientIdentity, maxResponse, &notFound));
     // A pinned 404 from an older host confirms that it did not handle the request.
-    if (createsWithId && notFound) {
+    if (*request.legacy_query && notFound) {
         qInfo() << "session-displays-v2 create unsupported http 404";
         notFound = false;
         reply.reset(openAuroraPairedPost(QStringLiteral("aurora-session-displays"),
-            operation, clientIdentity, maxResponse, &notFound));
+            QString::fromLatin1(request.legacy_query), clientIdentity, maxResponse, &notFound));
     }
     if (notFound)
         return QByteArrayLiteral("unsupported");
@@ -660,12 +712,8 @@ QByteArray NvHTTP::sendAuroraPrivacyAppearance(const QString& action, const QByt
 
 bool NvHTTP::isValidAuroraSafetyRequest(const QString& sessionId, const QString& action)
 {
-    static const QRegularExpression gainAction(QStringLiteral(R"(\Again-(?:status|100|[1-9][0-9]?|0)\z)"));
-    return isAuroraSafetySessionId(sessionId) &&
-        (action == "status" || action == "mute-on" || action == "mute-off" ||
-         action == "restore-on" || action == "restore-off" ||
-         action == "lock-on" || action == "lock-off" || action == "finish" ||
-         gainAction.match(action).hasMatch());
+    const auto name = action.toLatin1();
+    return isAuroraSafetySessionId(sessionId) && aurora_safety_action_valid(name.constData(), name.size());
 }
 
 QByteArray NvHTTP::sendAuroraSessionSafety(const QString& sessionId, const QString& action,

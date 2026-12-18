@@ -170,6 +170,15 @@ public:
         return true;
     }
 
+    // A lost release acknowledgment can cause a retry after the input was
+    // already restored. Never acknowledge an outstanding video boundary early.
+    bool releaseInput(bool prepared, bool hasFirstFrame, bool inputPaused)
+    {
+        if (hasFirstFrame && !sent_) return false;
+        if (!paused_) return !prepared && !inputPaused && !requested_ && !pending_ && !sent_;
+        return release();
+    }
+
     bool release()
     {
         if (!paused_) return false;
@@ -205,7 +214,7 @@ private:
 
 class DisplayControlReader {
 public:
-    enum class Command { Pause, Present, Release, PrepareVideoFormat };
+    enum class Command { Pause, Present, Release, PrepareVideoFormat, VideoCadence };
 
     template<class Dispatch>
     void feed(std::string_view bytes, Dispatch&& dispatch)
@@ -244,9 +253,15 @@ private:
         constexpr std::string_view release = StreamSession::DisplayRelease;
         constexpr std::string_view present = StreamSession::DisplayPresent;
         constexpr std::string_view prepare = VideoFormatPrepare;
+        constexpr std::string_view cadence = StreamSession::VideoCadence;
         if (line == pause.substr(0, pause.size() - 1)) dispatch(Command::Pause, 0, 0, 0);
         else if (line == release.substr(0, release.size() - 1)) dispatch(Command::Release, 0, 0, 0);
-        else if (line.substr(0, present.size()) == present) {
+        else if (line.substr(0, cadence.size()) == cadence) {
+            uint32_t fps = 0;
+            if (uint32(line.substr(cadence.size()), fps) && fps &&
+                fps <= static_cast<uint32_t>((std::numeric_limits<int>::max)()))
+                dispatch(Command::VideoCadence, fps, 0, 0);
+        } else if (line.substr(0, present.size()) == present) {
             line.remove_prefix(present.size());
             const auto comma = line.find(',');
             uint32_t generation = 0;

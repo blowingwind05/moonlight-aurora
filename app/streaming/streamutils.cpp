@@ -74,17 +74,11 @@ Uint32 StreamUtils::getPlatformWindowFlags()
 
 void StreamUtils::scaleSourceToDestinationSurface(SDL_Rect* src, SDL_Rect* dst)
 {
-    int dstH = SDL_ceilf((float)dst->w * src->h / src->w);
-    int dstW = SDL_ceilf((float)dst->h * src->w / src->h);
-
-    if (dstH > dst->h) {
-        dst->x += (dst->w - dstW) / 2;
-        dst->w = dstW;
-    }
-    else {
-        dst->y += (dst->h - dstH) / 2;
-        dst->h = dstH;
-    }
+    const auto vp = aurora_viewport_compute(dst->w, dst->h, src->w, src->h, 1, 0, 0);
+    dst->x += int(vp.x);
+    dst->y += int(vp.y);
+    dst->w = int(vp.width);
+    dst->h = int(vp.height);
 }
 
 void StreamUtils::screenSpaceToNormalizedDeviceCoords(SDL_FRect* rect, int viewportWidth, int viewportHeight)

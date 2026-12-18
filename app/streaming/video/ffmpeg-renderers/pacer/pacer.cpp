@@ -197,10 +197,8 @@ void Pacer::enqueueFrameForRenderingAndUnlock(AVFrame *frame)
 // or an event synchronized with V-sync
 void Pacer::handleVsync(int timeUntilNextVsyncMillis)
 {
-    // Make sure initialize() has been called
-    SDL_assert(m_MaxVideoFps != 0);
-
     m_FrameQueueLock.lock();
+    SDL_assert(m_MaxVideoFps != 0);
 
     // If the queue length history entries are large, be strict
     // about dropping excess frames.
@@ -255,6 +253,18 @@ void Pacer::handleVsync(int timeUntilNextVsyncMillis)
     // Place the first frame on the render queue
     enqueueFrameForRenderingAndUnlock(m_PacingQueue.dequeue());
 }
+
+#ifdef AURORA_STREAM_RUNTIME
+void Pacer::setVideoCadence(int fps)
+{
+    QMutexLocker lock(&m_FrameQueueLock);
+    if (fps <= 0 || fps == m_MaxVideoFps) return;
+    m_MaxVideoFps = fps;
+    // Only the drop heuristics belong to the old rate. Keep all queued frames.
+    m_PacingQueueHistory.clear();
+    m_RenderQueueHistory.clear();
+}
+#endif
 
 bool Pacer::initialize(SDL_Window* window, int maxVideoFps, bool enablePacing)
 {
@@ -366,7 +376,7 @@ void Pacer::renderFrame(AVFrame* frame)
         }
 
         // Keep a rolling 500 ms window of render queue history
-        if (m_RenderQueueHistory.count() == m_MaxVideoFps / 2) {
+        if (m_RenderQueueHistory.count() == qMax(1, m_MaxVideoFps / 2)) {
             m_RenderQueueHistory.dequeue();
         }
 
@@ -398,11 +408,9 @@ void Pacer::dropFrameForEnqueue(QQueue<AVFrame*>& queue)
 
 void Pacer::submitFrame(AVFrame* frame)
 {
-    // Make sure initialize() has been called
-    SDL_assert(m_MaxVideoFps != 0);
-
     // Queue the frame and possibly wake up the render thread
     m_FrameQueueLock.lock();
+    SDL_assert(m_MaxVideoFps != 0);
     if (m_VsyncSource != nullptr) {
         dropFrameForEnqueue(m_PacingQueue);
         m_PacingQueue.enqueue(frame);

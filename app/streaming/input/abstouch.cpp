@@ -79,8 +79,7 @@ void SdlInputHandler::handleAbsoluteFingerEvent(SDL_TouchFingerEvent* event)
 
     // Scale window-relative events to be video-relative and clamp to video region
     StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
-    float vidrelx = qMin(qMax((int)(event->x * windowWidth), dst.x), dst.x + dst.w) - dst.x;
-    float vidrely = qMin(qMax((int)(event->y * windowHeight), dst.y), dst.y + dst.h) - dst.y;
+    const auto point = StreamUtils::mapVideoPointer(dst, int(event->x * windowWidth), int(event->y * windowHeight));
 
     uint8_t eventType;
     switch (event->type) {
@@ -130,13 +129,13 @@ void SdlInputHandler::handleAbsoluteFingerEvent(SDL_TouchFingerEvent* event)
         }
 
         if (isPen) {
-            LiSendPenEvent(eventType, LI_TOOL_TYPE_PEN, 0, vidrelx / dst.w, vidrely / dst.h, event->pressure,
+            LiSendPenEvent(eventType, LI_TOOL_TYPE_PEN, 0, point.u, point.v, event->pressure,
                            0.0f, 0.0f, LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
         }
         else
 #endif
         {
-            LiSendTouchEvent(eventType, pointerId, vidrelx / dst.w, vidrely / dst.h, event->pressure,
+            LiSendTouchEvent(eventType, pointerId, point.u, point.v, event->pressure,
                              0.0f, 0.0f, LI_ROT_UNKNOWN);
         }
 
@@ -196,11 +195,10 @@ void SdlInputHandler::emulateAbsoluteFingerEvent(SDL_TouchFingerEvent* event)
             event->timestamp - m_LastTouchUpEvent.timestamp > DOUBLE_TAP_DEAD_ZONE_DELAY ||
             qSqrt(qPow(event->x - m_LastTouchUpEvent.x, 2) + qPow(event->y - m_LastTouchUpEvent.y, 2)) > DOUBLE_TAP_DEAD_ZONE_DELTA) {
         // Scale window-relative events to be video-relative and clamp to video region
-        short x = qMin(qMax((int)(event->x * windowWidth), dst.x), dst.x + dst.w);
-        short y = qMin(qMax((int)(event->y * windowHeight), dst.y), dst.y + dst.h);
+        const auto point = StreamUtils::mapVideoPointer(dst, int(event->x * windowWidth), int(event->y * windowHeight));
 
         // Update the cursor position relative to the video region
-        LiSendMousePositionEvent(x - dst.x, y - dst.y, dst.w, dst.h);
+        LiSendMousePositionEvent(short(point.x), short(point.y), dst.w, dst.h);
     }
 
     if (event->type == SDL_FINGERDOWN) {

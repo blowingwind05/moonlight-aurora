@@ -7,7 +7,10 @@
 #ifdef AURORA_STREAM_RUNTIME
 #include "aurora-connection-details.h"
 #include "aurora-capture-size.h"
+#include "aurora_video.h"
+#include "aurora_route.h"
 #include "aurora-cursor-sync.h"
+#include "aurora-video-format.h"
 #include <QJsonDocument>
 #include <QMutex>
 #include <memory>
@@ -157,10 +160,10 @@ bool Session::prepareAuroraVideoFormat(uint32_t width, uint32_t height, uint32_t
     if (!session || session->m_AuroraDisplayThread != SDL_ThreadID() || session->m_TransportLost ||
         !session->m_AuroraDisplayOffered || !session->m_AuroraDisplayBarrier.canPrepareVideoFormat() ||
         session->m_AuroraPreparedVideoFormat || !target.valid() ||
-        !session->m_VideoDecoder || !session->m_VideoDecoder->canConfirmAuroraPresentation()) return false;
+        !session->m_VideoDecoder ||
+        !Aurora::canReconfigureVideo(session->m_ActiveVideoFormat,
+                                     session->m_VideoDecoder->canConfirmAuroraPresentation())) return false;
 
-    const auto codec = session->m_ActiveVideoFormat;
-    if (codec != VIDEO_FORMAT_H264 && codec != VIDEO_FORMAT_H265 && codec != VIDEO_FORMAT_H265_MAIN10) return false;
     const auto maximum = session->m_VideoDecoder->getDecoderMaxResolution();
     if (!maximum.isEmpty() && (int(width) > maximum.width() || int(height) > maximum.height())) return false;
     if (int(width) == session->m_ActiveVideoWidth && int(height) == session->m_ActiveVideoHeight &&
@@ -173,13 +176,26 @@ bool Session::prepareAuroraVideoFormat(uint32_t width, uint32_t height, uint32_t
     return true;
 }
 
+bool Session::setAuroraVideoCadence(int fps)
+{
+    auto* session = get();
+    if (!session || session->m_AuroraDisplayThread != SDL_ThreadID() || session->m_TransportLost ||
+        fps <= 0 || auroraDisplayInputPaused() || session->m_AuroraPreparedVideoFormat) return false;
+
+    // A later SDL renderer reset must also pick up the confirmed cadence.
+    session->m_ActiveVideoFrameRate = fps;
+    if (session->m_VideoDecoder) session->m_VideoDecoder->setAuroraVideoCadence(fps);
+    return true;
+}
+
 bool Session::releaseAuroraDisplayInput()
 {
     auto* session = get();
     if (!session || session->m_AuroraDisplayThread != SDL_ThreadID()) return false;
     const bool switched = session->m_AuroraDisplayBarrier.sent();
-    if (session->m_AuroraVideoFirstFrame && !switched) return false;
-    if (!session->m_AuroraDisplayBarrier.release()) return false;
+    if (!session->m_AuroraDisplayBarrier.releaseInput(session->m_AuroraPreparedVideoFormat.has_value(),
+                                                       session->m_AuroraVideoFirstFrame.has_value(),
+                                                       auroraDisplayInputPaused())) return false;
     if (session->m_AuroraPreparedVideoFormat && !switched && session->m_VideoDecoder && !session->m_TransportLost) {
         // The host rejected preparation before reporting a new frame. Rejoin
         // the previous format on an IDR after dropping packets during the pause.
@@ -208,9 +224,14 @@ void Session::updateAuroraDisplayCallbacks()
 
     m_AuroraPrivacy->pauseDisplayInput = {};
     m_AuroraPrivacy->prepareVideoFormat = {};
+    m_AuroraPrivacy->setVideoCadence = {};
     m_AuroraPrivacy->presentDisplayAfter = {};
     m_AuroraPrivacy->releaseDisplayInput = {};
-    if (!m_AuroraDisplayThread || !m_AuroraDisplayOffered || !m_AuroraPrivacy->target.isValid()) return;
+    if (!m_AuroraDisplayThread || !m_AuroraPrivacy->target.isValid()) return;
+    m_AuroraPrivacy->setVideoCadence = [current](int fps) {
+        return current() && setAuroraVideoCadence(fps);
+    };
+    if (!m_AuroraDisplayOffered) return;
 
     // A renderer reset can temporarily remove presentation support. Keep
     // release available to the UI if it already paused this worker.
@@ -260,7 +281,8 @@ void Session::clConnectionTerminated(int errorCode)
 {
     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
 #ifdef AURORA_STREAM_RUNTIME
-    s_ActiveSession->m_TransportLost.store(errorCode == ML_ERROR_TRANSPORT_LOST);
+    static_assert(AURORA_TRANSPORT_LOST == ML_ERROR_TRANSPORT_LOST);
+    s_ActiveSession->m_TransportLost.store(aurora_route_transport_lost(errorCode));
     s_ActiveSession->m_PortTestResults = 0;
 #else
     s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
@@ -914,44 +936,21 @@ bool Session::initialize()
     switch (m_Preferences->videoCodecConfig)
     {
     case StreamingPreferences::VCC_AUTO:
-#if 0
-        // TODO: Determine if AV1 is better depending on the decoder
-        if (m_Preferences->enableHdr && isHardwareDecodeAvailable(testWindow,
-                                                                  m_Preferences->videoDecoderSelection,
-                                                                  VIDEO_FORMAT_AV1_MAIN10,
-                                                                  m_StreamConfig.width,
-                                                                  m_StreamConfig.height,
-                                                                  m_StreamConfig.fps)) {
-            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8 | VIDEO_FORMAT_AV1_MAIN10;
-        }
-        else if (isHardwareDecodeAvailable(testWindow,
-                                           m_Preferences->videoDecoderSelection,
-                                           VIDEO_FORMAT_AV1_MAIN8,
-                                           m_StreamConfig.width,
-                                           m_StreamConfig.height,
-                                           m_StreamConfig.fps)) {
-            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
-        }
+    {
+        const auto hardware = [&](int format) {
+            return isHardwareDecodeAvailable(testWindow, m_Preferences->videoDecoderSelection,
+                                             format, m_StreamConfig.width, m_StreamConfig.height,
+                                             m_StreamConfig.fps);
+        };
+        const bool main10 = m_Preferences->enableHdr && hardware(VIDEO_FORMAT_H265_MAIN10);
+        const bool hevc = main10 || hardware(VIDEO_FORMAT_H265);
+#ifdef AURORA_STREAM_RUNTIME
+        m_StreamConfig.supportedVideoFormats = aurora_video_offer(AURORA_CODEC_AUTO, main10, false, hevc);
+#else
+        if (hevc) m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
+        if (main10) m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265_MAIN10;
 #endif
-
-        // TODO: Determine if HEVC is better depending on the decoder
-        if (m_Preferences->enableHdr && isHardwareDecodeAvailable(testWindow,
-                                                                  m_Preferences->videoDecoderSelection,
-                                                                  VIDEO_FORMAT_H265_MAIN10,
-                                                                  m_StreamConfig.width,
-                                                                  m_StreamConfig.height,
-                                                                  m_StreamConfig.fps)) {
-            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265 | VIDEO_FORMAT_H265_MAIN10;
-        }
-        else if (isHardwareDecodeAvailable(testWindow,
-                                           m_Preferences->videoDecoderSelection,
-                                           VIDEO_FORMAT_H265,
-                                           m_StreamConfig.width,
-                                           m_StreamConfig.height,
-                                           m_StreamConfig.fps)) {
-            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
-        }
-
+    }
 #ifdef Q_OS_DARWIN
         {
             // Prior to GFE 3.11, GFE did not allow us to constrain
@@ -970,29 +969,22 @@ bool Session::initialize()
 #endif
         break;
     case StreamingPreferences::VCC_FORCE_H264:
-        break;
     case StreamingPreferences::VCC_FORCE_HEVC:
     case StreamingPreferences::VCC_FORCE_HEVC_HDR_DEPRECATED:
-        m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
-        if (m_Preferences->enableHdr) {
-            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265_MAIN10;
-        }
+    case StreamingPreferences::VCC_FORCE_AV1: {
+        const auto choice = m_Preferences->videoCodecConfig;
+#ifdef AURORA_STREAM_RUNTIME
+        const auto preference = choice == StreamingPreferences::VCC_FORCE_AV1 ? AURORA_CODEC_AV1 :
+            choice == StreamingPreferences::VCC_FORCE_H264 ? AURORA_CODEC_H264 : AURORA_CODEC_HEVC;
+        m_StreamConfig.supportedVideoFormats = aurora_video_offer(preference, m_Preferences->enableHdr, true, true);
+#else
+        if (choice != StreamingPreferences::VCC_FORCE_H264)
+            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265 | (m_Preferences->enableHdr ? VIDEO_FORMAT_H265_MAIN10 : 0);
+        if (choice == StreamingPreferences::VCC_FORCE_AV1)
+            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8 | (m_Preferences->enableHdr ? VIDEO_FORMAT_AV1_MAIN10 : 0);
+#endif
         break;
-    case StreamingPreferences::VCC_FORCE_AV1:
-        m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
-        if (m_Preferences->enableHdr) {
-            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN10;
-        }
-
-        // We'll try to fall back to HEVC first if AV1 fails. We'd rather not fall back
-        // straight to H.264 if the user asked for AV1 and the host doesn't support it.
-        if (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN8) {
-            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
-        }
-        if (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN10) {
-            m_StreamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265_MAIN10;
-        }
-        break;
+    }
     }
 
     switch (m_Preferences->windowMode)
@@ -1093,7 +1085,11 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     }
 
     if (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) {
+#ifdef AURORA_STREAM_RUNTIME
+        if (!(aurora_video_features(m_Computer->serverCodecModeSupport) & AURORA_HOST_AV1)) {
+#else
         if (!(m_Computer->serverCodecModeSupport & SCM_MASK_AV1)) {
+#endif
             if (m_Preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_AV1) {
                 emitLaunchWarning(tr("Your host software or GPU doesn't support encoding AV1."));
             }
@@ -1209,8 +1205,12 @@ bool Session::validateLaunch(SDL_Window* testWindow)
 
         // Check for compatibility between server and client codecs
         if ((m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) && // Ignore this check if we already failed one above
+#ifdef AURORA_STREAM_RUNTIME
+            !aurora_video_matching_hdr(m_StreamConfig.supportedVideoFormats, m_Computer->serverCodecModeSupport)) {
+#else
             !(((m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_MAIN10) && (m_Computer->serverCodecModeSupport & SCM_HEVC_MAIN10)) ||
               ((m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN10) && (m_Computer->serverCodecModeSupport & SCM_AV1_MAIN10)))) {
+#endif
             emitLaunchWarning(tr("Your host PC and client PC don't support the same HDR video codecs."));
             m_StreamConfig.supportedVideoFormats &= ~VIDEO_FORMAT_MASK_10BIT;
         }
@@ -2545,6 +2545,9 @@ void Session::execInternal()
                         std::puts(releaseAuroraDisplayInput() ? Aurora::StreamSession::DisplayReleased
                                                             : Aurora::StreamSession::DisplayReleaseDenied);
                         std::fflush(stdout);
+                        break;
+                    case Aurora::DisplayControlReader::Command::VideoCadence:
+                        setAuroraVideoCadence(static_cast<int>(first));
                         break;
                     case Aurora::DisplayControlReader::Command::PrepareVideoFormat:
                         std::puts(prepareAuroraVideoFormat(first, second, third) ? Aurora::VideoFormatPrepared
