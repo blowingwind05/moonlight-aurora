@@ -1596,8 +1596,12 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         return;
     }
     const NSRect video = [self fullscreenVideoBounds];
+    // On notched Macs the screen extends above the fullscreen content. Keep
+    // the path from the physical edge to the title panel inside this screen.
+    NSScreen* screen = _window.screen ?: NSScreen.mainScreen;
+    const CGFloat screenTop = screen ? NSMaxY(screen.frame) : NSMaxY(video);
     const bool inside = pointer.x >= NSMinX(video) && pointer.x < NSMaxX(video) &&
-                        pointer.y <= NSMaxY(video) && pointer.y >= NSMinY(video);
+                        pointer.y <= screenTop && pointer.y >= NSMinY(video);
     if (_titlePanel.parentWindow) {
         if (!NSEqualRects(_titlePanel.frame, [self fullscreenTitleFrame])) [self revealFullscreenTitle];
         if (inside && pointer.y >= NSMinY(_titlePanel.frame) - 3) {
@@ -1610,7 +1614,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         return;
     }
     const bool enabled = _companionState.value(QStringLiteral("fullScreenTopBarReveal"), true).toBool();
-    if (!enabled || !inside || pointer.y < NSMaxY(video) - 4 || NSEvent.pressedMouseButtons) {
+    const bool nearTop = pointer.y >= screenTop - 4 || std::abs(pointer.y - NSMaxY(video)) <= 4;
+    if (!enabled || !inside || !nearTop || NSEvent.pressedMouseButtons) {
         _topEdgeSince = 0;
     } else if (!_topEdgeSince) {
         _topEdgeSince = now;
