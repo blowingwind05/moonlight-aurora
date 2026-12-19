@@ -832,6 +832,7 @@ static void centerAuroraStreamWindowButtons(NSWindow* window, int titleBarHeight
     BOOL _nativeFullscreen;
     BOOL _nativeFullscreenTransition;
     BOOL _sdlFullscreenRequest;
+    NSRect _windowedFrameBeforeFullscreen;
     int _encodedWidth;
     int _encodedHeight;
 }
@@ -1845,6 +1846,9 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)beginFullscreenRequest
 {
+    if (!_nativeFullscreen && !(_window.styleMask & NSWindowStyleMaskFullScreen) &&
+        NSIsEmptyRect(_windowedFrameBeforeFullscreen))
+        _windowedFrameBeforeFullscreen = _window.frame;
     _sdlFullscreenRequest = YES;
     [self detachFullscreenChrome];
     [self clearVideoAspectConstraint];
@@ -1860,6 +1864,8 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
 
 - (void)windowWillEnterFullscreen:(NSNotification*)notification
 {
+    if (NSIsEmptyRect(_windowedFrameBeforeFullscreen))
+        _windowedFrameBeforeFullscreen = _window.frame;
     _nativeFullscreenTransition = YES;
     [self detachFullscreenChrome];
     [self clearVideoAspectConstraint];
@@ -1910,6 +1916,21 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         _qtTitleSpacer.hidden = NO;
         [self showFullscreenControls:NO];
         [self showIfWindowed];
+        if (!NSIsEmptyRect(_windowedFrameBeforeFullscreen)) {
+            // AppKit can restore the fullscreen content size before the
+            // native toolbar is shown, adding its height to the old frame.
+            // Restore the frame only after windowed chrome has been laid out.
+            const auto frame = _windowedFrameBeforeFullscreen;
+            _windowedFrameBeforeFullscreen = NSZeroRect;
+            for (NSScreen* screen in NSScreen.screens) {
+                if (NSIntersectsRect(screen.visibleFrame, frame)) {
+                    if (!NSEqualRects(_window.frame, frame))
+                        [_window setFrame:frame display:NO];
+                    [self showIfWindowed];
+                    break;
+                }
+            }
+        }
     }
 }
 
