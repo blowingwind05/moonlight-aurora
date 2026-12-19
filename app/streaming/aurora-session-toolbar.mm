@@ -1,4 +1,5 @@
 #include "aurora-session-toolbar.h"
+#include "../cli/aurora-mac-window.h"
 #include "aurora_preferences.h"
 #include "aurora_video.h"
 #include "aurora-session-toolbar-layout.h"
@@ -3263,28 +3264,9 @@ bool installAuroraSessionToolbar(SDL_Window* window, const QString& deviceName, 
     }
 
     installSessionToolbar(native, controller, preserveWindowFrame);
-    if (preserveWindowFrame && videoWidth > 0 && videoHeight > 0) {
-        // At the first decoded frame, correct a small aspect mismatch caused
-        // by the connection-to-playback titlebar handoff. Keep the window's
-        // width and top-left corner, and leave deliberately different shapes
-        // to the normal aspect-fit renderer.
-        [native.contentView.superview layoutSubtreeIfNeeded];
-        NSView* video = native.contentView;
-        const NSSize pixels = [video convertRectToBacking:video.bounds].size;
-        const CGFloat targetHeight = std::round(pixels.width * videoHeight / videoWidth);
-        const CGFloat delta = targetHeight - pixels.height;
-        if (pixels.height > 0 && std::abs(delta) >= 1 && std::abs(delta) <= pixels.height * 0.01) {
-            auto frame = native.frame;
-            const CGFloat points = [video convertSizeFromBacking:NSMakeSize(0, delta)].height;
-            frame.size.height += points;
-            frame.origin.y -= points;
-            NSScreen* screen = native.screen ?: NSScreen.mainScreen;
-            if (screen && NSMinY(frame) >= NSMinY(screen.visibleFrame) &&
-                frame.size.height >= native.minSize.height && frame.size.height <= native.maxSize.height) {
-                [native setFrame:frame display:NO];
-                [controller showIfWindowed];
-            }
-        }
+    if (preserveWindowFrame && [native.windowController isKindOfClass:[AuroraConnectWindow class]]) {
+        auto* stage = (AuroraConnectWindow*)native.windowController;
+        [stage fitInitialVideoWidth:videoWidth height:videoHeight];
     }
     return true;
 }

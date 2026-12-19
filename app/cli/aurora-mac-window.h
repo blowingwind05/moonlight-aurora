@@ -17,5 +17,6 @@
          progress:(BOOL)progress failure:(BOOL)failure offerQuit:(BOOL)offerQuit;
 - (void)hideConnection;
 - (void)showPlayback;
+- (void)fitInitialVideoWidth:(int)width height:(int)height;
 - (void)finish;
 @end
