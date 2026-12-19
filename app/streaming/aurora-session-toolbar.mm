@@ -1,5 +1,6 @@
 #include "aurora-session-toolbar.h"
 #include "aurora_preferences.h"
+#include "aurora_video.h"
 #include "aurora-session-toolbar-layout.h"
 #include "aurora-connection-details.h"
 #include "aurora-mac-session-transport.h"
@@ -30,6 +31,7 @@
 
 namespace {
     constexpr CGFloat GroupHeight = 44;
+    constexpr CGFloat FullscreenRevealDepth = 16;
     constexpr CGFloat DisplayTabHeight = 37;
     constexpr CGFloat DisplayTabTopInset = 7;
     constexpr CGFloat BrandSize = 28;
@@ -1600,11 +1602,15 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
     // the path from the physical edge to the title panel inside this screen.
     NSScreen* screen = _window.screen ?: NSScreen.mainScreen;
     const CGFloat screenTop = screen ? NSMaxY(screen.frame) : NSMaxY(video);
+    // Use the same aspect fit as playback, including any letterbox above the image.
+    const auto viewport = aurora_viewport_compute(NSWidth(video), NSHeight(video),
+                                                   _encodedWidth, _encodedHeight, 1, 0, 0);
+    const CGFloat revealBottom = NSMaxY(video) - viewport.y - FullscreenRevealDepth;
     const bool inside = pointer.x >= NSMinX(video) && pointer.x < NSMaxX(video) &&
                         pointer.y <= screenTop && pointer.y >= NSMinY(video);
     if (_titlePanel.parentWindow) {
         if (!NSEqualRects(_titlePanel.frame, [self fullscreenTitleFrame])) [self revealFullscreenTitle];
-        if (inside && pointer.y >= NSMinY(_titlePanel.frame) - 3) {
+        if (inside && pointer.y >= std::min(revealBottom, NSMinY(_titlePanel.frame) - 3)) {
             _hideTitleAfter = 0;
         } else if (!_hideTitleAfter) {
             _hideTitleAfter = now + 0.4;
@@ -1614,8 +1620,7 @@ static void installSessionToolbar(NSWindow* native, AuroraSessionToolbarControll
         return;
     }
     const bool enabled = _companionState.value(QStringLiteral("fullScreenTopBarReveal"), true).toBool();
-    const bool nearTop = pointer.y >= screenTop - 4 || std::abs(pointer.y - NSMaxY(video)) <= 4;
-    if (!enabled || !inside || !nearTop || NSEvent.pressedMouseButtons) {
+    if (!enabled || !inside || pointer.y < revealBottom || NSEvent.pressedMouseButtons) {
         _topEdgeSince = 0;
     } else if (!_topEdgeSince) {
         _topEdgeSince = now;
